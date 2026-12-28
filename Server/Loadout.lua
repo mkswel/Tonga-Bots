@@ -6,6 +6,9 @@ local Log = require('Log')
 local Loadout = {}
 local EMPTY_NAMES = { [0] = 'NoPrimaryWeapon', [1] = 'NoSecondaryWeapon', [2] = 'NoGadget1',
     [5] = 'NoGadget2', [6] = 'NoGrenadeWeapon', [7] = 'NoMeleeWeapon' }
+local function isEmptyChoice(weapon)
+    return ((tostring(weapon.Name):match('[^/]+$') or ''):find('^No') ~= nil)
+end
 
 local function usable(weapon)
     local name = tostring(weapon.Name)
@@ -16,10 +19,9 @@ local function emptyWeapon(slot, snapshot)
     local name = 'Gameplay/Weapons/Common/' .. (EMPTY_NAMES[slot] or 'NoGadget1')
     local raw = ResourceManager:SearchForDataContainer(name)
     if raw and raw:Is('SoldierWeaponUnlockAsset') then
-        local weapon = SoldierWeaponUnlockAsset(raw)
-        if ServerRules.WeaponAllowed(snapshot, weapon) then
-            return weapon
-        end
+        -- These canonical assets contain no usable weapon. Their GUID may still be listed in a
+        -- category the server disabled, which must not make a banned slot impossible to clear.
+        return SoldierWeaponUnlockAsset(raw)
     end
     return nil
 end
@@ -78,11 +80,13 @@ function Loadout.Build(kit, class, firestorm, snapshot)
             if raw:Is('SoldierWeaponUnlockAsset') then
                 hasWeapon = true
                 local weapon = SoldierWeaponUnlockAsset(raw)
-                if usable(weapon) and ServerRules.WeaponAllowed(snapshot, weapon) then
+                if usable(weapon) and isEmptyChoice(weapon) then
+                    -- Kit-provided empty choices are safe regardless of the category metadata
+                    -- attached to their GUID. They do not grant a weapon to the bot.
+                    empty = empty or weapon
+                elseif usable(weapon) and ServerRules.WeaponAllowed(snapshot, weapon) then
                     local name = tostring(weapon.Name)
-                    if (name:match('[^/]+$') or ''):find('^No') then
-                        empty = empty or weapon
-                    elseif not firestorm or slot == 7 then
+                    if not firestorm or slot == 7 then
                         table.insert(options, weapon)
                     end
                 end

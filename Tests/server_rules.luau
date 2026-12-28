@@ -256,6 +256,35 @@ end
 print('PASS all six empty weapon assets and in-kit placeholder fallback')
 
 do
+    local rules, loadout = boot()
+    for _, field in ipairs(fields) do
+        settings[field] = field == 'EnableMeleeWeapons'
+    end
+    -- Empty-slot entries must remain usable even when their dependency GUID is categorized
+    -- under a disabled weapon category, so a restricted default can always be cleared.
+    for _, name in pairs(emptyNames) do
+        weapon('Gameplay/Weapons/Common/' .. name, 2)
+    end
+    local melee = weapon('legal/melee', 1)
+    local slots = {}
+    for slot in pairs(emptyNames) do
+        slots[slot] = slot == 7 and { weapon('banned/melee-slot', 2), melee }
+            or { weapon('banned/slot' .. slot, 2) }
+    end
+    local k = kit('all/melee-only', slots)
+    local plan = loadout.Build(k, 'Assault', false, rules.Get())
+    check(plan ~= nil, 'melee-only rules produce a loadout')
+    check(equipped(plan, 7) == melee, 'the only permitted melee weapon is selected')
+    for slot, name in pairs(emptyNames) do
+        if slot ~= 7 then
+            check(equipped(plan, slot).Name == 'Gameplay/Weapons/Common/' .. name,
+                'restricted slot is cleared even when its placeholder GUID is categorized as banned ' .. slot)
+        end
+    end
+end
+print('PASS melee-only server rules keep bots deployable with empty restricted slots')
+
+do
     local rules = boot()
     for class, index in pairs(classes) do
         settings['Kit' .. index .. 'Enabled'] = false

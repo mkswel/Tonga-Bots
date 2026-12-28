@@ -30,7 +30,9 @@ This integration adds the checks needed by the plugin's own class selection and 
   Existing random choice preferences apply within the remaining legal candidates.
 - Empty choices use the kit's own `No...` entry or the common `NoPrimaryWeapon`, `NoSecondaryWeapon`, `NoGadget1`,
   `NoGadget2`, `NoGrenadeWeapon` and `NoMeleeWeapon` assets. Fixed equipment slots without a dedicated empty asset
-  use `NoGadget1`. The six common empty assets share the game's inert weapon blueprint.
+  use `NoGadget1`. The six common empty assets share the game's inert weapon blueprint. Empty choices are always
+  accepted as structural slot-clearing entries even if their GUID metadata points at a disabled category, because
+  they do not grant a usable weapon.
 - V9 `ApplyCustomization` only replaces supplied slots. Its `removeAllExistingWeapons` and `activeSlot` fields
   do not clear defaults. Explicit empty entries prevent a banned default from surviving soldier creation.
 - The selected melee slot also controls melee input. Empty firearm slots are excluded from automatic gun selection.
