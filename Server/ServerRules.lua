@@ -45,7 +45,7 @@ local function errorDetail(stage, reason)
     return stage .. ' failed (' .. detail .. ')'
 end
 
-local function readSyncedSettings()
+local function readSetting(field)
     if not Settings then
         return nil, 'Settings.Get is unavailable'
     end
@@ -59,25 +59,20 @@ local function readSyncedSettings()
         return nil, 'Settings.Get is unavailable'
     end
 
-    -- Support static-function and object-method bindings of the same settings API.
-    -- The method form is tried only when the static form returns no settings.
-    local ok, settings = pcall(getter, 'SyncedBFSettings')
-    if ok and settings ~= nil and settings ~= false then
-        return settings
+    -- TONGA Settings:Get reads one fully-qualified setting at a time. Query the
+    -- documented object-method form first, then accommodate static wrappers that
+    -- reject the receiver argument.
+    local key = 'SyncedBFSettings.' .. field
+    local ok, value = pcall(getter, Settings, key)
+    if ok then
+        return value
     end
-    local firstError = not ok and settings or nil
-
-    local methodOk, methodSettings = pcall(getter, Settings, 'SyncedBFSettings')
-    if methodOk and methodSettings ~= nil and methodSettings ~= false then
-        return methodSettings
+    local methodError = value
+    local staticOk, staticValue = pcall(getter, key)
+    if staticOk then
+        return staticValue
     end
-    if not methodOk then
-        return nil, errorDetail('Settings.Get', methodSettings)
-    end
-    if firstError then
-        return nil, errorDetail('Settings.Get', firstError)
-    end
-    return nil, 'SyncedBFSettings is unavailable'
+    return nil, errorDetail('Settings:Get ' .. field, methodError)
 end
 
 local function readDatabase()
@@ -136,11 +131,6 @@ end
 function ServerRules.Get()
     local failure = nil
     local ok, snapshot = pcall(function()
-        local settings, settingsFailure = readSyncedSettings()
-        if not settings then
-            failure = settingsFailure
-            return nil
-        end
         if not dependencies then
             local loadedOk, loaded, reason = pcall(readDatabase)
             if not loadedOk then
@@ -154,11 +144,9 @@ function ServerRules.Get()
         end
         local values = {}
         for _, field in ipairs(CATEGORY_FIELDS) do
-            local fieldOk, rawValue = pcall(function()
-                return settings[field]
-            end)
-            if not fieldOk then
-                failure = errorDetail('SyncedBFSettings.' .. field, rawValue)
+            local rawValue, settingsFailure = readSetting(field)
+            if settingsFailure then
+                failure = settingsFailure
                 return nil
             end
             local value = booleanSetting(rawValue)
@@ -169,11 +157,9 @@ function ServerRules.Get()
             values[field] = value
         end
         for _, field in pairs(KIT_FIELDS) do
-            local fieldOk, rawValue = pcall(function()
-                return settings[field]
-            end)
-            if not fieldOk then
-                failure = errorDetail('SyncedBFSettings.' .. field, rawValue)
+            local rawValue, settingsFailure = readSetting(field)
+            if settingsFailure then
+                failure = settingsFailure
                 return nil
             end
             local value = booleanSetting(rawValue)

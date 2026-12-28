@@ -58,7 +58,11 @@ local function boot()
         Driving = { Walled = no, Adopt = noop }, Flying = { LostOnSpawn = no, Adopt = noop },
     }
     host = setmetatable({
-        Settings = { Get = function(name) assert(name == 'SyncedBFSettings') return settings end },
+        Settings = { Get = function(_, name)
+            local field = type(name) == 'string' and name:match('^SyncedBFSettings%.(.+)$')
+            assert(field, 'Settings:Get expects a fully-qualified setting key')
+            return settings[field]
+        end },
         ResourceManager = { SearchForDataContainer = function(_, name)
             if name == 'GameConfigurations/CustomGamesWeaponSettings' then
                 return container('CustomGamesWeaponSettingsAsset', { WeaponSettings = groups })
@@ -410,23 +414,25 @@ do
     host.Settings = { Get = function() error('unavailable') end }
     rules.Reset()
     check(rules.Get() == nil, 'reflection errors contained')
-    check(lastWarning:find('Settings.Get failed %(unavailable%)'), 'settings failures include the operation and error: ' .. tostring(lastWarning))
+    check(lastWarning:find('Settings:Get EnableMeleeWeapons failed (unavailable)', 1, true), 'settings failures include the field and error: ' .. tostring(lastWarning))
     check(not lastWarning:find('tonga%-bots%-rules%-'), 'settings diagnostics omit temporary absolute paths')
     host.Settings = setmetatable({}, { __index = function() error('getter lookup denied') end })
     rules.Reset()
     check(rules.Get() == nil and lastWarning:find('Settings.Get lookup failed'), 'settings getter lookup errors are identified')
-    host.Settings = { Get = function() return setmetatable({}, {
-        __index = function(_, field) error('field read denied: ' .. tostring(field)) end,
-    }) end }
+    host.Settings = { Get = function(_, key) error('setting read denied: ' .. tostring(key)) end }
     rules.Reset()
-    check(rules.Get() == nil and lastWarning:find('SyncedBFSettings%.EnableMeleeWeapons failed'), 'field read errors identify the settings field')
+    check(rules.Get() == nil and lastWarning:find('Settings:Get EnableMeleeWeapons failed', 1, true), 'field read errors identify the settings field')
     host.Settings = { Get = function(self, name)
-        assert(self == host.Settings and name == 'SyncedBFSettings', 'method-style Settings.Get receives its owner')
-        return settings
+        assert(self == host.Settings and type(name) == 'string' and name:match('^SyncedBFSettings%.'),
+            'method-style Settings:Get receives its owner and full key')
+        return settings[name:match('^SyncedBFSettings%.(.+)$')]
     end }
     rules.Reset()
     check(rules.Get() ~= nil, 'method-style Settings.Get is supported')
-    host.Settings.Get = function() return settings end
+    host.Settings.Get = function(name)
+        assert(type(name) == 'string' and name:match('^SyncedBFSettings%.'), 'static Settings.Get receives a full key without owner')
+        return settings[name:match('^SyncedBFSettings%.(.+)$')]
+    end
     groups = {}
     rules.Reset()
     check(rules.Get() == nil, 'missing dependency database pauses deployment')
