@@ -34,6 +34,52 @@ local function booleanSetting(value)
     return nil
 end
 
+local function errorDetail(stage, reason)
+    local detail = tostring(reason):gsub('[\r\n]+', ' ')
+    -- Luau often prefixes a runtime exception with the script's absolute path.
+    -- Keep the actionable message without copying a user's directory into logs.
+    detail = detail:match(':%d+:%s*(.+)$') or detail
+    if #detail > 180 then
+        detail = detail:sub(1, 177) .. '...'
+    end
+    return stage .. ' failed (' .. detail .. ')'
+end
+
+local function readSyncedSettings()
+    if not Settings then
+        return nil, 'Settings.Get is unavailable'
+    end
+    local getterOk, getter = pcall(function()
+        return Settings.Get
+    end)
+    if not getterOk then
+        return nil, errorDetail('Settings.Get lookup', getter)
+    end
+    if type(getter) ~= 'function' then
+        return nil, 'Settings.Get is unavailable'
+    end
+
+    -- Support static-function and object-method bindings of the same settings API.
+    -- The method form is tried only when the static form returns no settings.
+    local ok, settings = pcall(getter, 'SyncedBFSettings')
+    if ok and settings ~= nil and settings ~= false then
+        return settings
+    end
+    local firstError = not ok and settings or nil
+
+    local methodOk, methodSettings = pcall(getter, Settings, 'SyncedBFSettings')
+    if methodOk and methodSettings ~= nil and methodSettings ~= false then
+        return methodSettings
+    end
+    if not methodOk then
+        return nil, errorDetail('Settings.Get', methodSettings)
+    end
+    if firstError then
+        return nil, errorDetail('Settings.Get', firstError)
+    end
+    return nil, 'SyncedBFSettings is unavailable'
+end
+
 local function readDatabase()
     local container = ResourceManager:SearchForDataContainer('GameConfigurations/CustomGamesWeaponSettings')
     if not container or not container:Is('CustomGamesWeaponSettingsAsset') then
@@ -90,17 +136,17 @@ end
 function ServerRules.Get()
     local failure = nil
     local ok, snapshot = pcall(function()
-        if not Settings or type(Settings.Get) ~= 'function' then
-            failure = 'Settings.Get is unavailable'
-            return nil
-        end
-        local settings = Settings.Get('SyncedBFSettings')
+        local settings, settingsFailure = readSyncedSettings()
         if not settings then
-            failure = 'SyncedBFSettings is unavailable'
+            failure = settingsFailure
             return nil
         end
         if not dependencies then
-            local loaded, reason = readDatabase()
+            local loadedOk, loaded, reason = pcall(readDatabase)
+            if not loadedOk then
+                failure = errorDetail('weapon dependency asset lookup', loaded)
+                return nil
+            end
             if not loaded then
                 failure = reason
                 return nil
@@ -108,7 +154,14 @@ function ServerRules.Get()
         end
         local values = {}
         for _, field in ipairs(CATEGORY_FIELDS) do
-            local value = booleanSetting(settings[field])
+            local fieldOk, rawValue = pcall(function()
+                return settings[field]
+            end)
+            if not fieldOk then
+                failure = errorDetail('SyncedBFSettings.' .. field, rawValue)
+                return nil
+            end
+            local value = booleanSetting(rawValue)
             if value == nil then
                 failure = 'unsupported SyncedBFSettings value for ' .. field
                 return nil
@@ -116,7 +169,14 @@ function ServerRules.Get()
             values[field] = value
         end
         for _, field in pairs(KIT_FIELDS) do
-            local value = booleanSetting(settings[field])
+            local fieldOk, rawValue = pcall(function()
+                return settings[field]
+            end)
+            if not fieldOk then
+                failure = errorDetail('SyncedBFSettings.' .. field, rawValue)
+                return nil
+            end
+            local value = booleanSetting(rawValue)
             if value == nil then
                 failure = 'unsupported SyncedBFSettings value for ' .. field
                 return nil

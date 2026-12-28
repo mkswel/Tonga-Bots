@@ -20,7 +20,7 @@ local fields = {
 }
 local classes = { Assault = 1, Medic = 2, Support = 3, Recon = 4, Tanker = 5, Pilot = 6 }
 local settings, assets, groups, modules, players, spawners, host
-local warnings, applied, calls, mode = 0, 0, 0, ''
+local warnings, lastWarning, applied, calls, mode = 0, nil, 0, 0, ''
 local serial = 0
 local function container(kind, values)
     values = values or {}
@@ -49,10 +49,10 @@ end
 local function boot()
     defaults()
     assets, groups, players, spawners = {}, {}, {}, {}
-    warnings, applied, calls, mode = 0, 0, 0, ''
+    warnings, lastWarning, applied, calls, mode = 0, nil, 0, 0, ''
     modules = {
         Config = { LoadoutSlots = { 0, 1, 2, 5, 6 } }, Clock = { now = 100 },
-        Log = { Warn = function() warnings += 1 end, Limited = noop, Notice = noop, Info = noop },
+        Log = { Warn = function(message) warnings += 1 lastWarning = message end, Limited = noop, Notice = noop, Info = noop },
         Stats = { Add = noop }, Perf = { Stop = noop }, Behavior = { For = function() return { antitank = 0, vehicle = 0 } end },
         GameMode = { HasSectors = no }, Vehicles = { List = function() return {} end, Track = noop },
         Driving = { Walled = no, Adopt = noop }, Flying = { LostOnSpawn = no, Adopt = noop },
@@ -408,7 +408,24 @@ do
     host.Settings = nil
     check(rules.Get() == nil and warnings == 2, 'missing Settings API cannot reuse stale permissive rules')
     host.Settings = { Get = function() error('unavailable') end }
+    rules.Reset()
     check(rules.Get() == nil, 'reflection errors contained')
+    check(lastWarning:find('Settings.Get failed %(unavailable%)'), 'settings failures include the operation and error: ' .. tostring(lastWarning))
+    check(not lastWarning:find('tonga%-bots%-rules%-'), 'settings diagnostics omit temporary absolute paths')
+    host.Settings = setmetatable({}, { __index = function() error('getter lookup denied') end })
+    rules.Reset()
+    check(rules.Get() == nil and lastWarning:find('Settings.Get lookup failed'), 'settings getter lookup errors are identified')
+    host.Settings = { Get = function() return setmetatable({}, {
+        __index = function(_, field) error('field read denied: ' .. tostring(field)) end,
+    }) end }
+    rules.Reset()
+    check(rules.Get() == nil and lastWarning:find('SyncedBFSettings%.EnableMeleeWeapons failed'), 'field read errors identify the settings field')
+    host.Settings = { Get = function(self, name)
+        assert(self == host.Settings and name == 'SyncedBFSettings', 'method-style Settings.Get receives its owner')
+        return settings
+    end }
+    rules.Reset()
+    check(rules.Get() ~= nil, 'method-style Settings.Get is supported')
     host.Settings.Get = function() return settings end
     groups = {}
     rules.Reset()

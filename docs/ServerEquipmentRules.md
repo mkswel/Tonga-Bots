@@ -2,9 +2,11 @@
 
 ## Rule source and application timing
 
-[ServerRules.lua](../Server/ServerRules.lua) reads `Settings.Get('SyncedBFSettings')` when a bot deploys. The settings
-map may contain only explicit overrides, so omitted weapon-category and kit switches use the game's enabled defaults.
-Boolean values are accepted as booleans or `0` / `1` flags.
+[ServerRules.lua](../Server/ServerRules.lua) reads `Settings.Get('SyncedBFSettings')` when a bot deploys. It supports both
+static-function and object-method bindings of `Settings.Get`. The settings map may contain only explicit overrides, so
+omitted weapon-category and kit switches use the game's enabled defaults. Boolean values are accepted as booleans or
+`0` / `1` flags. If the settings or weapon dependency lookup fails, the plugin keeps deployment paused and logs the
+failing operation and exception message without retaining an absolute script path.
 The existing TONGA reflection interface supplies the applied BFV settings. Equipment groups come from the loaded
 `GameConfigurations/CustomGamesWeaponSettings` asset. The plugin uses each weapon's `instanceGuid` to resolve its group.
 It preserves the native database's classification of firearms, explosives, grenades, supplies, tools and other gadgets.
