@@ -145,6 +145,20 @@ print('PASS all 24 category mappings and immutable applied snapshots')
 
 do
     local rules = boot()
+    settings = { EnableMeleeWeapons = '1', EnableWeaponsForAll = '0', Kit1Enabled = 1 }
+    local allClassWeapon = weapon('all-class/opaque', 10)
+    local ordinaryWeapon = weapon('ordinary/opaque', 15)
+    local snapshot = rules.Get()
+    check(snapshot ~= nil, 'sparse settings with serialized flags are readable')
+    check(snapshot.EnableMeleeWeapons and not snapshot.EnableWeaponsForAll, 'serialized 1/0 flags are normalized')
+    check(snapshot.EnableShotguns and snapshot.Kit2Enabled, 'missing overrides use enabled defaults')
+    check(rules.WeaponAllowed(snapshot, ordinaryWeapon), 'omitted weapon category keeps its native default')
+    check(not rules.WeaponAllowed(snapshot, allClassWeapon), 'explicit disabled category remains enforced')
+end
+print('PASS sparse SyncedBFSettings and numeric/string Boolean values')
+
+do
+    local rules = boot()
     local member = weapon('dependency/test', 2)
     local group = groups[#groups]
     group.InvertedDependency = 3
@@ -387,8 +401,8 @@ print('PASS tanker and pilot inventory, both teams and rule changes during bundl
 
 do
     local rules = boot()
-    settings.EnableShotguns = nil
-    check(rules.Get() == nil and rules.Get() == nil and warnings == 1, 'incomplete settings pause deployment with one warning')
+    settings.EnableShotguns = 'invalid'
+    check(rules.Get() == nil and rules.Get() == nil and warnings == 1, 'invalid settings pause deployment with one warning')
     defaults()
     check(rules.Get() ~= nil, 'settings recover')
     host.Settings = nil

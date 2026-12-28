@@ -22,14 +22,26 @@ local function guid(value)
     return tostring(value):lower():gsub('[{}%-]', '')
 end
 
+local function booleanSetting(value)
+    -- SyncedBFSettings can be a sparse override map, and the native/TONGA bridge may expose
+    -- bools as numeric or serialized flags. Unset kit and weapon switches use their enabled default.
+    if value == nil or value == true or value == 1 or value == '1' then
+        return true
+    end
+    if value == false or value == 0 or value == '0' then
+        return false
+    end
+    return nil
+end
+
 local function readDatabase()
     local container = ResourceManager:SearchForDataContainer('GameConfigurations/CustomGamesWeaponSettings')
     if not container or not container:Is('CustomGamesWeaponSettingsAsset') then
-        return false
+        return false, 'weapon dependency asset is unavailable'
     end
     local rules = CustomGamesWeaponSettingsAsset(container).WeaponSettings
     if not rules or #rules == 0 then
-        return false
+        return false, 'weapon dependency list is empty'
     end
     local byGuid, conflicts = {}, {}
     for _, raw in ipairs(rules) do
@@ -76,36 +88,52 @@ end
 -- Read only the engine's applied settings at deployment. Launcher drafts take effect on the next round.
 -- Never replace a living bot's equipment just because a saved setting changed.
 function ServerRules.Get()
+    local failure = nil
     local ok, snapshot = pcall(function()
-        if not Settings or not Settings.Get then
+        if not Settings or type(Settings.Get) ~= 'function' then
+            failure = 'Settings.Get is unavailable'
             return nil
         end
         local settings = Settings.Get('SyncedBFSettings')
-        if not settings or not dependencies and not readDatabase() then
+        if not settings then
+            failure = 'SyncedBFSettings is unavailable'
             return nil
+        end
+        if not dependencies then
+            local loaded, reason = readDatabase()
+            if not loaded then
+                failure = reason
+                return nil
+            end
         end
         local values = {}
         for _, field in ipairs(CATEGORY_FIELDS) do
-            local value = settings[field]
-            if type(value) ~= 'boolean' then
+            local value = booleanSetting(settings[field])
+            if value == nil then
+                failure = 'unsupported SyncedBFSettings value for ' .. field
                 return nil
             end
             values[field] = value
         end
         for _, field in pairs(KIT_FIELDS) do
-            local value = settings[field]
-            if type(value) ~= 'boolean' then
+            local value = booleanSetting(settings[field])
+            if value == nil then
+                failure = 'unsupported SyncedBFSettings value for ' .. field
                 return nil
             end
             values[field] = value
         end
         return values
     end)
-    if not ok or not snapshot then
+    if not ok then
+        snapshot = nil
+        failure = 'reading SyncedBFSettings or weapon dependencies failed'
+    end
+    if not snapshot then
         current = nil
         if not warned then
             warned = true
-            Log.Warn('Server equipment rules unavailable. Bot deployment waits for SyncedBFSettings and weapon dependencies.')
+            Log.Warn('Server equipment rules unavailable (' .. (failure or 'unknown reason') .. '). Bot deployment waits for valid settings and weapon dependencies.')
         end
         return nil
     end
