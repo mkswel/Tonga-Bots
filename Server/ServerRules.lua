@@ -29,13 +29,84 @@ local dependencies, incompatible, current = nil, nil, nil
 local revision, warned = 0, false
 local lastAppliedLogRevision = 0
 
+local function reflectedProperty(object, name)
+    if type(object) == 'table' then
+        return object[name]
+    end
+    -- TONGA's reflected userdata exposes fields through Luau's direct-field
+    -- opcode. Dynamic object[name] lookup bypasses that bridge and returns nil.
+    if name == 'instanceGuid' then return object.instanceGuid end
+    if name == 'InstanceGuid' then return object.InstanceGuid end
+    if name == 'guid' then return object.guid end
+    if name == 'Guid' then return object.Guid end
+    if name == 'unlockGuid' then return object.unlockGuid end
+    if name == 'UnlockGuid' then return object.UnlockGuid end
+    if name == 'Name' then return object.Name end
+    if name == 'name' then return object.name end
+    if name == 'value' then return object.value end
+    if name == 'Value' then return object.Value end
+    if name == 'WeaponSettings' then return object.WeaponSettings end
+    if name == 'weaponSettings' then return object.weaponSettings end
+    if name == 'Dependency' then return object.Dependency end
+    if name == 'dependency' then return object.dependency end
+    if name == 'InvertedDependency' then return object.InvertedDependency end
+    if name == 'invertedDependency' then return object.invertedDependency end
+    if name == 'AdditionalDependencies' then return object.AdditionalDependencies end
+    if name == 'additionalDependencies' then return object.additionalDependencies end
+    if name == 'DependsOnAnyOfThese' then return object.DependsOnAnyOfThese end
+    if name == 'dependsOnAnyOfThese' then return object.dependsOnAnyOfThese end
+    if name == 'WeaponUnlockGuids' then return object.WeaponUnlockGuids end
+    if name == 'weaponUnlockGuids' then return object.weaponUnlockGuids end
+    if name == 'IncompatibleWeaponUnlockGuids' then return object.IncompatibleWeaponUnlockGuids end
+    if name == 'incompatibleWeaponUnlockGuids' then return object.incompatibleWeaponUnlockGuids end
+    if name == 'count' then return object.count end
+    if name == 'Count' then return object.Count end
+    if name == 'length' then return object.length end
+    if name == 'Length' then return object.Length end
+    if name == 'size' then return object.size end
+    if name == 'Size' then return object.Size end
+    if name == 'numElements' then return object.numElements end
+    if name == 'NumElements' then return object.NumElements end
+    if name == 'EnableMeleeWeapons' then return object.EnableMeleeWeapons end
+    if name == 'EnableShotguns' then return object.EnableShotguns end
+    if name == 'EnableHandguns' then return object.EnableHandguns end
+    if name == 'EnableExplosives' then return object.EnableExplosives end
+    if name == 'EnableLightMachineGun' then return object.EnableLightMachineGun end
+    if name == 'EnableSubMachineGun' then return object.EnableSubMachineGun end
+    if name == 'EnableSemiAutoRifle' then return object.EnableSemiAutoRifle end
+    if name == 'EnableSingleActionRifle' then return object.EnableSingleActionRifle end
+    if name == 'EnableGadgets' then return object.EnableGadgets end
+    if name == 'EnableWeaponsForAll' then return object.EnableWeaponsForAll end
+    if name == 'EnableBoltActionCarbines' then return object.EnableBoltActionCarbines end
+    if name == 'EnablePistolCarbines' then return object.EnablePistolCarbines end
+    if name == 'EnableMediumMachineGuns' then return object.EnableMediumMachineGuns end
+    if name == 'EnableAntiMaterielRifles' then return object.EnableAntiMaterielRifles end
+    if name == 'EnableAssaultRifles' then return object.EnableAssaultRifles end
+    if name == 'EnableSelfLoadingRifles' then return object.EnableSelfLoadingRifles end
+    if name == 'EnableAntiVehicleLaunchers' then return object.EnableAntiVehicleLaunchers end
+    if name == 'EnableAntiInfantryLaunchers' then return object.EnableAntiInfantryLaunchers end
+    if name == 'EnableAmmoSupplyGadgets' then return object.EnableAmmoSupplyGadgets end
+    if name == 'EnableHealingSupplyGadgets' then return object.EnableHealingSupplyGadgets end
+    if name == 'EnableSelfHealGadgets' then return object.EnableSelfHealGadgets end
+    if name == 'EnableHandGrenades' then return object.EnableHandGrenades end
+    if name == 'EnableBuildTools' then return object.EnableBuildTools end
+    if name == 'EnableReinforcementGadget' then return object.EnableReinforcementGadget end
+    if name == 'Kit1Enabled' then return object.Kit1Enabled end
+    if name == 'Kit2Enabled' then return object.Kit2Enabled end
+    if name == 'Kit3Enabled' then return object.Kit3Enabled end
+    if name == 'Kit4Enabled' then return object.Kit4Enabled end
+    if name == 'Kit5Enabled' then return object.Kit5Enabled end
+    if name == 'Kit6Enabled' then return object.Kit6Enabled end
+    return nil
+end
+
 local function property(object, ...)
     if object == nil then
         return nil
     end
     for _, name in ipairs({ ... }) do
         local ok, value = pcall(function()
-            return object[name]
+            return reflectedProperty(object, name)
         end)
         if ok and value ~= nil then
             return value
@@ -61,7 +132,7 @@ local function describeProperties(object, names)
     local fields = {}
     for _, name in ipairs(names) do
         local ok, value = pcall(function()
-            return object and object[name]
+            return object and property(object, name)
         end)
         table.insert(fields, name .. '=' .. (ok and describe(value) or '<error>'))
     end
@@ -104,7 +175,7 @@ local function collectionLength(value)
     end
     for _, name in ipairs({ 'count', 'Count', 'length', 'Length', 'size', 'Size', 'numElements', 'NumElements' }) do
         local memberOk, member = pcall(function()
-            local candidate = value[name]
+            local candidate = property(value, name)
             if type(candidate) == 'function' then
                 return candidate(value)
             end
@@ -240,13 +311,13 @@ local function readSetting(field)
             return nil, false
         end
         local ok, value = pcall(function()
-            return groupValue[name]
+            return property(groupValue, name)
         end)
         if ok and value ~= nil and scalar(value) then
             return value, true
         end
         ok, value = pcall(function()
-            return groupValue[field]
+            return property(groupValue, field)
         end)
         if ok and value ~= nil and scalar(value) then
             return value, true
