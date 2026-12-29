@@ -57,8 +57,14 @@ local function reflectedProperty(object, name)
     if name == 'dependsOnAnyOfThese' then return object.dependsOnAnyOfThese end
     if name == 'WeaponUnlockGuids' then return object.WeaponUnlockGuids end
     if name == 'weaponUnlockGuids' then return object.weaponUnlockGuids end
+    if name == 'WeaponUnlockGuidsArray' then return object.WeaponUnlockGuidsArray end
+    if name == 'weaponUnlockGuidsArray' then return object.weaponUnlockGuidsArray end
+    if name == 'WeaponUnlockGuid' then return object.WeaponUnlockGuid end
+    if name == 'weaponUnlockGuid' then return object.weaponUnlockGuid end
     if name == 'IncompatibleWeaponUnlockGuids' then return object.IncompatibleWeaponUnlockGuids end
     if name == 'incompatibleWeaponUnlockGuids' then return object.incompatibleWeaponUnlockGuids end
+    if name == 'IncompatibleWeaponUnlockGuidsArray' then return object.IncompatibleWeaponUnlockGuidsArray end
+    if name == 'incompatibleWeaponUnlockGuidsArray' then return object.incompatibleWeaponUnlockGuidsArray end
     if name == 'count' then return object.count end
     if name == 'Count' then return object.Count end
     if name == 'length' then return object.length end
@@ -113,6 +119,10 @@ local function property(object, ...)
         end
     end
     return nil
+end
+
+local function propertyFrom(primary, secondary, ...)
+    return property(primary, ...) or property(secondary, ...)
 end
 
 local function describe(value)
@@ -383,21 +393,24 @@ local function readDatabase()
     local ruleCount = eachValue(rules, function(raw)
         local rule = CustomGamesWeaponSetting(raw)
         if #samples < 2 then
-            table.insert(samples, describe(raw) .. ' => ' .. describeProperties(rule,
-                { 'WeaponUnlockGuids', 'weaponUnlockGuids', 'Dependency', 'dependency' }))
+            table.insert(samples, describe(raw) .. ' => rule[' .. describeProperties(rule,
+                { 'WeaponUnlockGuids', 'weaponUnlockGuids', 'Dependency', 'dependency' })
+                .. '] raw[' .. describeProperties(raw,
+                { 'WeaponUnlockGuids', 'weaponUnlockGuids', 'Dependency', 'dependency' }) .. ']')
         end
         local entry = {
-            category = property(rule, 'Dependency', 'dependency'),
-            inverted = property(rule, 'InvertedDependency', 'invertedDependency'),
+            category = propertyFrom(rule, raw, 'Dependency', 'dependency'),
+            inverted = propertyFrom(rule, raw, 'InvertedDependency', 'invertedDependency'),
             additional = {}
         }
-        eachValue(property(rule, 'AdditionalDependencies', 'additionalDependencies'), function(rawExtra)
+        eachValue(propertyFrom(rule, raw, 'AdditionalDependencies', 'additionalDependencies'), function(rawExtra)
             local extra = UnlockDependency(rawExtra)
             local any = {}
-            eachValue(property(extra, 'DependsOnAnyOfThese', 'dependsOnAnyOfThese'), function(category)
+            eachValue(propertyFrom(extra, rawExtra, 'DependsOnAnyOfThese', 'dependsOnAnyOfThese'), function(category)
                 table.insert(any, category)
             end)
-            local extraGuids = property(extra, 'WeaponUnlockGuids', 'weaponUnlockGuids')
+            local extraGuids = propertyFrom(extra, rawExtra, 'WeaponUnlockGuids', 'weaponUnlockGuids',
+                'WeaponUnlockGuidsArray', 'weaponUnlockGuidsArray', 'WeaponUnlockGuid', 'weaponUnlockGuid')
             eachGuid(extraGuids, function(id)
                 local key = guid(id)
                 if key then
@@ -406,13 +419,17 @@ local function readDatabase()
                 end
             end)
         end)
-        eachGuid(property(rule, 'WeaponUnlockGuids', 'weaponUnlockGuids'), function(id)
+        local ruleGuids = propertyFrom(rule, raw, 'WeaponUnlockGuids', 'weaponUnlockGuids',
+            'WeaponUnlockGuidsArray', 'weaponUnlockGuidsArray', 'WeaponUnlockGuid', 'weaponUnlockGuid')
+        eachGuid(ruleGuids, function(id)
             local key = guid(id)
             if key then
                 byGuid[key] = byGuid[key] or entry
             end
         end)
-        eachGuid(property(rule, 'IncompatibleWeaponUnlockGuids', 'incompatibleWeaponUnlockGuids'), function(id)
+        local incompatibleGuids = propertyFrom(rule, raw, 'IncompatibleWeaponUnlockGuids', 'incompatibleWeaponUnlockGuids',
+            'IncompatibleWeaponUnlockGuidsArray', 'incompatibleWeaponUnlockGuidsArray')
+        eachGuid(incompatibleGuids, function(id)
             local key = guid(id)
             if key then
                 conflicts[key] = conflicts[key] or {}
