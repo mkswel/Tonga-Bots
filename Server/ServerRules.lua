@@ -17,6 +17,7 @@ local KIT_FIELDS = { Assault = 'Kit1Enabled', Medic = 'Kit2Enabled', Support = '
     Tanker = 'Kit5Enabled', Pilot = 'Kit6Enabled' }
 local dependencies, incompatible, current = nil, nil, nil
 local revision, warned = 0, false
+local lastAppliedLogRevision = 0
 
 local function guid(value)
     return tostring(value):lower():gsub('[{}%-]', '')
@@ -59,20 +60,60 @@ local function readSetting(field)
         return nil, 'Settings.Get is unavailable'
     end
 
-    -- TONGA Settings:Get reads one fully-qualified setting at a time. Query the
-    -- documented object-method form first, then accommodate static wrappers that
-    -- reject the receiver argument.
-    local key = 'SyncedBFSettings.' .. field
-    local ok, value = pcall(getter, Settings, key)
-    if ok then
-        return value
+    -- TONGA Settings:Get takes the group and field as separate arguments. Passing
+    -- a dotted key as the first argument makes the runtime look for a group named
+    -- "SyncedBFSettings.EnableShotguns" and always returns nil.
+    local function scalar(value)
+        local valueType = type(value)
+        return value == nil or valueType == 'boolean' or valueType == 'number' or valueType == 'string'
     end
-    local methodError = value
-    local staticOk, staticValue = pcall(getter, key)
-    if staticOk then
+    local function fromGroup(group)
+        if group == nil then
+            return nil, false
+        end
+        local ok, value = pcall(function()
+            return group[field]
+        end)
+        if ok and scalar(value) then
+            return value, true
+        end
+        return nil, false
+    end
+
+    local methodOk, methodValue = pcall(getter, Settings, 'SyncedBFSettings', field)
+    if methodOk and scalar(methodValue) and methodValue ~= nil then
+        return methodValue
+    end
+    local staticOk, staticValue = pcall(getter, 'SyncedBFSettings', field)
+    if staticOk and scalar(staticValue) and staticValue ~= nil then
         return staticValue
     end
-    return nil, errorDetail('Settings:Get ' .. field, methodError)
+
+    -- Older TONGA builds expose the same API as Get(group), returning a settings
+    -- object. Keep this fallback for those builds and for an unset field, where
+    -- the two-argument form legitimately returns nil.
+    local groupMethodOk, groupMethod = pcall(getter, Settings, 'SyncedBFSettings')
+    if groupMethodOk then
+        local value, found = fromGroup(groupMethod)
+        if found then
+            return value
+        end
+    end
+    local groupStaticOk, groupStatic = pcall(getter, 'SyncedBFSettings')
+    if groupStaticOk then
+        local value, found = fromGroup(groupStatic)
+        if found then
+            return value
+        end
+    end
+    if methodOk and scalar(methodValue) then
+        return methodValue
+    end
+    if staticOk and scalar(staticValue) then
+        return staticValue
+    end
+    local reason = not methodOk and methodValue or not staticOk and staticValue or groupMethod
+    return nil, errorDetail('Settings:Get ' .. field, reason or 'setting is unavailable')
 end
 
 local function readDatabase()
@@ -123,7 +164,24 @@ end
 function ServerRules.Reset()
     dependencies, incompatible, current = nil, nil, nil
     warned = false
+    lastAppliedLogRevision = 0
     revision += 1
+end
+
+local function disabledSummary(snapshot)
+    local disabled = {}
+    for _, field in ipairs(CATEGORY_FIELDS) do
+        if snapshot[field] == false then
+            table.insert(disabled, field)
+        end
+    end
+    for class, field in pairs(KIT_FIELDS) do
+        if snapshot[field] == false then
+            table.insert(disabled, class .. ':' .. field)
+        end
+    end
+    table.sort(disabled)
+    return #disabled > 0 and table.concat(disabled, ',') or 'none'
 end
 
 -- Read only the engine's applied settings at deployment. Launcher drafts take effect on the next round.
@@ -191,6 +249,10 @@ function ServerRules.Get()
         revision += 1
         snapshot.revision, snapshot.allowed = revision, {}
         current = snapshot
+        if lastAppliedLogRevision ~= revision then
+            lastAppliedLogRevision = revision
+            Log.Info(string.format('Applied server equipment rules revision %d (disabled: %s)', revision, disabledSummary(snapshot)))
+        end
     end
     warned = false
     return current

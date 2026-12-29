@@ -58,9 +58,9 @@ local function boot()
         Driving = { Walled = no, Adopt = noop }, Flying = { LostOnSpawn = no, Adopt = noop },
     }
     host = setmetatable({
-        Settings = { Get = function(_, name)
-            local field = type(name) == 'string' and name:match('^SyncedBFSettings%.(.+)$')
-            assert(field, 'Settings:Get expects a fully-qualified setting key')
+        Settings = { Get = function(_, group, name)
+            assert(group == 'SyncedBFSettings' and type(name) == 'string', 'Settings:Get expects group and field')
+            local field = name
             return settings[field]
         end },
         ResourceManager = { SearchForDataContainer = function(_, name)
@@ -422,17 +422,23 @@ do
     host.Settings = { Get = function(_, key) error('setting read denied: ' .. tostring(key)) end }
     rules.Reset()
     check(rules.Get() == nil and lastWarning:find('Settings:Get EnableMeleeWeapons failed', 1, true), 'field read errors identify the settings field')
-    host.Settings = { Get = function(self, name)
-        assert(self == host.Settings and type(name) == 'string' and name:match('^SyncedBFSettings%.'),
-            'method-style Settings:Get receives its owner and full key')
-        return settings[name:match('^SyncedBFSettings%.(.+)$')]
+    host.Settings = { Get = function(self, group, name)
+        assert(self == host.Settings and group == 'SyncedBFSettings' and type(name) == 'string',
+            'method-style Settings:Get receives its owner, group and field')
+        return settings[name]
     end }
     rules.Reset()
     check(rules.Get() ~= nil, 'method-style Settings.Get is supported')
-    host.Settings.Get = function(name)
-        assert(type(name) == 'string' and name:match('^SyncedBFSettings%.'), 'static Settings.Get receives a full key without owner')
-        return settings[name:match('^SyncedBFSettings%.(.+)$')]
+    host.Settings.Get = function(group, name)
+        assert(group == 'SyncedBFSettings' and type(name) == 'string', 'static Settings.Get receives group and field')
+        return settings[name]
     end
+    rules.Reset()
+    host.Settings.Get = function(group)
+        assert(group == 'SyncedBFSettings', 'group-only Settings.Get receives the group')
+        return settings
+    end
+    check(rules.Get() ~= nil and rules.Get().EnableShotguns == true, 'group-returning Settings.Get is supported')
     groups = {}
     rules.Reset()
     check(rules.Get() == nil, 'missing dependency database pauses deployment')
