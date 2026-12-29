@@ -43,6 +43,33 @@ local function isFirestormMode()
     return mode == 'DakarSquad0' or mode == 'DakarDuo0' or mode == 'DakarSolo0'
 end
 
+-- The launcher publishes the room-owned switch before loading a map. Bot
+-- PlayerManager slots are eligible for Firestorm's native pre-round roster
+-- only when the room explicitly disables that stage. A missing or malformed
+-- file is the conservative path and never makes a Bot count early.
+local firestormPreRoundEnabled = false
+local function readFirestormPreRoundPolicy()
+    if not isFirestormMode() or not File then
+        return false
+    end
+    local ok, raw = pcall(function() return File:Read('tpv-firestorm-preround.txt') end)
+    if not ok or type(raw) ~= 'string' then
+        return false
+    end
+    local mode, flag = raw:match('^TPV1 ([%w]+) ([01])%s*$')
+    return mode == tostring(Game:GetGameMode()) and flag == '1'
+end
+
+local function humanHasStartedDeploying()
+    for _, player in ipairs(PlayerManager:GetPlayers()) do
+        if player.onlineId ~= 0 and (player.isSpawnAllowed or
+            (player.soldier and player.soldier.isAlive)) then
+            return true
+        end
+    end
+    return false
+end
+
 local bots = {}
 local summaryTimer = 0.0
 -- One spawn attempt per 30 Hz step: every second tick at 60 Hz (scaled by the brain's stride). The rest wait their turn.
@@ -513,6 +540,7 @@ local trimFirestormPlayers
 -- Level:Loaded: arm the automatic bots (a dedicated test server has nobody to type !bots add).
 function BotManager.OnLevelLoaded()
     BotManager.SetRoundOver(false)
+    firestormPreRoundEnabled = readFirestormPreRoundPolicy()
     if isFirestormMode() and trimFirestormPlayers then
         trimFirestormPlayers()
     end
@@ -523,7 +551,9 @@ function BotManager.OnLevelLoaded()
     -- Register Firestorm Bot players as soon as the level is loaded. Their
     -- soldiers still wait for a loaded human anchor in BotSpawner, but the
     -- native pre-round roster sees the Bot slots from the beginning.
-    autoBotTimer = autoBotCount > 0 and (isFirestormMode() and 0 or Config.AutoBotDelay) or nil
+    autoBotTimer = autoBotCount > 0 and
+        (not isFirestormMode() and Config.AutoBotDelay or
+            (firestormPreRoundEnabled and 0 or Config.AutoBotDelay)) or nil
     autoBotsAdded, autoBotsWaitLogged = false, false
     firestormRosterLogged = false
     teamShare = nil
@@ -569,10 +599,13 @@ function BotManager.OnPlayerCreated(player)
     if player.onlineId ~= 0 then
         humanCreated[player.id], humanLoaded[player.id] = Clock.now, nil
         Log.Notice(string.format("human %s joining (team %d)", player.name, player.teamId))
+        if isFirestormMode() then
+            firestormPreRoundEnabled = readFirestormPreRoundPolicy()
+        end
         -- Firestorm decides whether to leave the hangar from the native roster
         -- that exists before Level:Loaded. Register the virtual player slots as
         -- soon as the first human joins, while soldiers still wait for the map.
-        if isFirestormMode() and not autoBotsAdded and autoBotTimer == nil then
+        if isFirestormMode() and firestormPreRoundEnabled and not autoBotsAdded and autoBotTimer == nil then
             autoBotCount = math.min(FIRESTORM_PLAYER_LIMIT, Config.MaxBots)
             autoBotTimer = 0.0
             Log.Notice("Firestorm pre-round roster registration armed")
@@ -1057,7 +1090,13 @@ function BotManager.OnEngineUpdate(deltaTime)
         if autoBotTimer <= 0 then
             -- (Waiting for a human: asked again every second.)
             local _, humans = humansByTeam()
-            if isFirestormMode() or not Config.AutoBotsWaitForHuman or humans > 0 then
+            local canStartAutoBots
+            if isFirestormMode() then
+                canStartAutoBots = firestormPreRoundEnabled or humanHasStartedDeploying()
+            else
+                canStartAutoBots = not Config.AutoBotsWaitForHuman or humans > 0
+            end
+            if canStartAutoBots then
                 autoBotTimer = nil
                 addAutoBots()
             else
