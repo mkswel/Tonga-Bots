@@ -108,9 +108,11 @@ at arm's length. They resume their orders when they lose sight of the enemy or c
 
 In Tonga-Pilot, save the server rules and select **Start next round** to apply them. Bots read the game's active
 rules when deploying. Saving a draft leaves the current round and living bots' equipment unchanged.
+After a melee-only round, you can re-enable individual primary categories and leave sidearms disabled.
+Bots whose class has an eligible primary equip one on deployment. Other classes can still be melee-only.
 If the runtime cannot provide the settings, dependency asset or a safe empty slot, bots wait to deploy and report the
-reason. If the dependency asset is present but its GUID collection is hidden by the runtime, the plugin uses a
-conservative slot-level fallback so bots can deploy without reintroducing disabled categories.
+reason. If the runtime hides part of the weapon list, the plugin can still identify the game's standard primaries.
+Unidentified primaries stay unavailable under partial restrictions.
 
 ## Known issues
 

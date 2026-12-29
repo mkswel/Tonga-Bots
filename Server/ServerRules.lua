@@ -15,18 +15,80 @@ local CATEGORY_FIELDS = {
 }
 local KIT_FIELDS = { Assault = 'Kit1Enabled', Medic = 'Kit2Enabled', Support = 'Kit3Enabled', Recon = 'Kit4Enabled',
     Tanker = 'Kit5Enabled', Pilot = 'Kit6Enabled' }
-local PRIMARY_FIELDS = {
-    'EnableAssaultRifles', 'EnableSemiAutoRifle', 'EnableBoltActionCarbines', 'EnableSubMachineGun',
-    'EnableLightMachineGun', 'EnableMediumMachineGuns', 'EnableShotguns', 'EnableAntiMaterielRifles',
-    'EnableSingleActionRifle', 'EnablePistolCarbines', 'EnableSelfLoadingRifles', 'EnableWeaponsForAll',
+-- Stock CustomGamesWeaponSettings.WeaponSettings, grouped by Dependency.
+-- Only primary unlock instance GUIDs are needed. The server still supplies all enabled flags.
+local PRIMARY_UNLOCKS = {
+    [2] = { -- Shotguns
+        '7973fbf1805140a992a02a0b87d00179', 'e4d60c6633d5408997f85c33fee3c0c7',
+        '9fbd0f47b2b04527b86015654e8023e4', '5d89166e58e146fdb85469641e9dcef7',
+        '16659b4fb340415e9148b54e9cacd9e1',
+    },
+    [5] = { -- LightMachineGuns
+        '35b148f67476425e8b90f7ba8c27a2ce', '41ce3caec3f443ecb815673b5002ed1c',
+        '20bb8b941a014d8ea2c77d19ce440802', 'd72d7ad0e7044da792a6f01691f96098',
+        'fe8d3960f3fa4462817c6ad380e01a64', 'b79b965ee080475da1cc2432de5f3bf5',
+        'ab7503c98ffa4b96b27e1032ddcd66b1', 'e2812647a994413bb24f24caf2578551',
+        'd312114cfd0848d2b098d8f46dee5147', 'e1bf52b25df14a8692e10b440ea5ff10',
+        '84040a9477ec4ade890f9a973922f06d',
+    },
+    [6] = { -- SubMachineGuns
+        '8aaa59514c5d4e5d93a3dddd366d3c03', '0aa8de1e07ab495c8d799acf2b90bca5',
+        '7ca580e6c62545a88b5c2fb5a63fdf01', 'a564b340686e4510ba9461b66c13ee81',
+        '591b59fbe20347c38d79ae1f9eb7c5dc', '70f9d3d559ef425c91152023d6b17353',
+        '38f1a5f37ae64bd0946130d1e6672879', '3302fc96b4e24dfdb6b3df81abf82bef',
+        'f78d619789104398a7d0c932c9f39cdd', 'ae414056af1d47809b093c277f6bc550',
+        '19caccc4de3241ee8ba488546a269048', '73260e182a0c4a49a9c9146d9afe2bdc',
+        '8e5a3801966c4f549ef23b4de15dcaf0', '3fba1ac8ced847269584ee4dafe283c1',
+    },
+    [7] = { -- SemiAutoRifles
+        '1635389e95a24392af67836c0ba82f11', '2062c1d223874469a43d9eb191d3753d',
+        'fbaa8b6ea18b4f199bc90786513e56ff', '3dca71ecebcc464cb3cd7251372fc0ad',
+        '37090f79133746c5b6c2fef7665f7757', '280f18fdbb004bbead3c203ed1f9aa66',
+        '9a61c686cde5488088e9905df12ecd70', 'c97cca78477e4a2aa4f85d5f2da14934',
+        'bc91ecaccf654d059f116276cf52d422', 'da71fbdc83e24eb2be38dd54144f967b',
+        '6d78a6c35a1f49299cf5ac421f0ba614',
+    },
+    [8] = { -- SingleActionRifles
+        '5ffe851736f84873bd90aaf2b9ecbe73', 'f5a9b2b984fd4dcf9f114decd13f8acf',
+        '040d9a07008542d087486bb46d2f081b', '149bf3d565b64876bd0f960f76805464',
+        '4804b27b08604d6e856c4d9f81afb9df', '3bd4e5b1d768422ba5455e46971f8f50',
+        '27f330e0eb5241bd83bebb1296ce1f2b',
+    },
+    [11] = { -- BoltActionCarbines
+        '8555306c22034fc2b045f9fa3108682e', '3cf30d0c8af04812b90b0c12a8683c24',
+        '818bebd4ac1a4d4cba16d45614de7822',
+    },
+    [12] = { -- PistolCarbines
+        '950a256a8bfc4576ab7c67af321849eb', 'a0146980960a4628bbe8481b741ea3ae',
+    },
+    [13] = { -- MediumMachineGuns
+        '4342f2163c82424eb9badcc92cc5c81f', '85cfc337f25a48e29efbd5fb0f75a382',
+        '4cd0d7f8718e41a5b70a09878fc9ce3f', '7100489660ff4f3880b852b411e9ddb8',
+        '438859c2985f4c0ea99c20f662748032', 'e066162391f849e5960155559702ae28',
+    },
+    [14] = { -- AntiMaterielRifles
+        'bffa22da685e4376a11aed3e3e91a419', '185980ebd4674d77a15cd6d5aec40c52',
+    },
+    [15] = { -- AssaultRifles
+        'cc34214e9e124ad4ab3dab16239bc103', 'dd36e432b1194d0f95a1541493bf7ee6',
+        '19f0e9c376d3412e94a967e3ad90d132', '6b07de60556843c0b1f6d51a13a9bd3c',
+        '038b2b8578244b44aad335055a8f4f86', '53415e9444cc447aad0448e517be2631',
+    },
+    [16] = { -- SelfLoadingRifles
+        '1f42e46e603b4325aa4231b86210d47c', 'ad20f7a23dbd4085b4129dc6f651106c',
+        '0051c8346cf94cfbbfbae54af000a9e5', '47beb21c2cd64ed0825333f8f980eb94',
+    },
 }
+local PRIMARY_FIELDS = { 'EnableWeaponsForAll' } -- This setting has no unlocks of its own.
+for category in pairs(PRIMARY_UNLOCKS) do
+    table.insert(PRIMARY_FIELDS, CATEGORY_FIELDS[category])
+end
 local GADGET_FIELDS = {
     'EnableGadgets', 'EnableExplosives', 'EnableAntiVehicleLaunchers', 'EnableAntiInfantryLaunchers',
     'EnableAmmoSupplyGadgets', 'EnableHealingSupplyGadgets', 'EnableSelfHealGadgets', 'EnableHandGrenades',
     'EnableBuildTools', 'EnableReinforcementGadget',
 }
-local dependencies, incompatible, current = nil, nil, nil
-local dependencyFallback = false
+local dependencies, primaryFallback, incompatible, current = nil, nil, nil, nil
 local revision, warned = 0, false
 local lastAppliedLogRevision = 0
 
@@ -459,21 +521,17 @@ local function readDatabase()
         return false, 'weapon dependency list is empty (' .. describeProperties(database,
             { 'WeaponSettings', 'weaponSettings' }) .. ')'
     end
-    local byGuid, conflicts = {}, {}
-    local samples = {}
+    local byGuid, conflicts, byCategory = {}, {}, {}
     local ruleCount = eachValue(rules, function(raw)
         local rule = CustomGamesWeaponSetting(raw)
-        if #samples < 2 then
-            table.insert(samples, describe(raw) .. ' => rule[' .. describeProperties(rule,
-                { 'WeaponUnlockGuids', 'weaponUnlockGuids', 'Dependency', 'dependency' })
-                .. '] raw[' .. describeProperties(raw,
-                { 'WeaponUnlockGuids', 'weaponUnlockGuids', 'Dependency', 'dependency' }) .. ']')
-        end
         local entry = {
             category = propertyFrom(rule, raw, 'Dependency', 'dependency'),
             inverted = propertyFrom(rule, raw, 'InvertedDependency', 'invertedDependency'),
             additional = {}
         }
+        if PRIMARY_UNLOCKS[entry.category] and not byCategory[entry.category] then
+            byCategory[entry.category] = entry
+        end
         eachValue(propertyFrom(rule, raw, 'AdditionalDependencies', 'additionalDependencies'), function(rawExtra)
             local extra = UnlockDependency(rawExtra)
             local any = {}
@@ -511,25 +569,29 @@ local function readDatabase()
     if ruleCount == 0 then
         return false, 'weapon dependency list is empty (' .. describe(rules) .. ')'
     end
+    -- A build may expose all, some or none of the membership arrays. Fill only
+    -- missing primary memberships, retaining visible inverted/additional rules.
+    local missing, missingCount = {}, 0
+    for category, keys in pairs(PRIMARY_UNLOCKS) do
+        local entry = byCategory[category] or { category = category, inverted = 0, additional = {} }
+        for _, key in ipairs(keys) do
+            if not byGuid[key] then
+                missing[key] = entry
+                missingCount += 1
+            end
+        end
+    end
+    dependencies, primaryFallback, incompatible = byGuid, missing, conflicts
     local count = 0
     for _ in pairs(byGuid) do
         count += 1
     end
-    if count == 0 then
-        -- The asset and its category rows are present, but this TONGA build does
-        -- not expose the GUID collection through Lua. Keep deployment safe with
-        -- a slot-level allowlist instead of blocking every bot indefinitely.
-        dependencies, incompatible = {}, {}
-        dependencyFallback = true
-        return true, 'weapon dependency GUIDs unavailable (' .. describe(rules)
-            .. '; entries=' .. tostring(ruleCount) .. '; samples=' .. table.concat(samples, ' | ') .. ')'
-    end
-    dependencies, incompatible = byGuid, conflicts
     local conflictCount = 0
     for _ in pairs(conflicts) do
         conflictCount += 1
     end
-    Log.Notice(string.format('Loaded server weapon dependency index (%d GUIDs, %d incompatible)', count, conflictCount))
+    Log.Notice(string.format('Loaded server weapon dependency index (%d native GUIDs, %d stock primary fallbacks, %d incompatible)',
+        count, missingCount, conflictCount))
     return true
 end
 
@@ -574,8 +636,7 @@ local function unknownWeaponAllowed(snapshot, slot)
 end
 
 function ServerRules.Reset()
-    dependencies, incompatible, current = nil, nil, nil
-    dependencyFallback = false
+    dependencies, primaryFallback, incompatible, current = nil, nil, nil, nil
     warned = false
     lastAppliedLogRevision = 0
     revision += 1
@@ -611,9 +672,6 @@ function ServerRules.Get()
             if not loaded then
                 failure = reason
                 return nil
-            end
-            if dependencyFallback then
-                Log.Notice('Weapon dependency GUIDs are unavailable; using conservative slot-level equipment rules')
             end
         end
         local values = {}
@@ -687,14 +745,14 @@ function ServerRules.WeaponAllowed(snapshot, weapon, slot)
     if not key then
         return false
     end
-    local rule = dependencies[key]
+    local rule = dependencies[key] or (slot == 0 and primaryFallback[key])
     if rule then
         local cached = snapshot.allowed[key]
         if cached ~= nil then
             return cached
         end
-    elseif incompatible[key] == nil then
-        return unknownWeaponAllowed(snapshot, slot)
+    elseif not unknownWeaponAllowed(snapshot, slot) then
+        return false
     end
     -- Native validator 0x1409E71C0 uses the first matching group, then checks every incompatible group.
     local allowed = true

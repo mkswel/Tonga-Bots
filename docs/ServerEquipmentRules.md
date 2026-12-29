@@ -8,8 +8,8 @@ deploys. A dotted key such as `SyncedBFSettings.EnableShotguns` is not a group n
 warning. The plugin keeps the native BFV category and kit field names, accepts sparse settings and boolean values as
 booleans or `0` / `1` flags. If the settings API or dependency asset lookup fails, deployment stays paused and the plugin
 logs the failing field or operation with the exception message, without retaining an absolute script path. When the
-asset is present but a TONGA build hides its GUID collection, the plugin keeps deployment available with a conservative
-slot-level allowlist and never treats an unknown weapon as legal after a category is disabled.
+asset is present but a TONGA build hides some or all GUID collections, the plugin fills gaps in primary weapon
+membership from the stock categories and applies conservative slot rules to unidentified items.
 The existing TONGA reflection interface supplies the applied BFV settings. Equipment groups come from the loaded
 `GameConfigurations/CustomGamesWeaponSettings` asset. The plugin resolves each weapon's reflected GUID, accepting the
 field casing, UUID string forms and normal, zero-based or keyed reflected collections exposed by different TONGA builds.
@@ -34,10 +34,18 @@ This integration adds the checks needed by the plugin's own class selection and 
 - The first GUID dependency group determines the base category and inverted dependency. Every matching additional
   dependency requires at least one enabled alternative. Additional dependencies also require an enabled base category.
   Enabled incompatible groups reject the weapon. This follows the native validator at `0x1409E71C0`.
-- Unlisted GUIDs remain allowed when queried directly, following native behavior. During bot loadout construction, an
-  unlisted GUID cannot bypass a changed server rule. Primary, sidearm, gadget and melee slots use a fail-closed
-  fallback until the dependency asset identifies the item, so a stale or differently shaped reflection object cannot
-  reintroduce a banned weapon.
+- For slot 0 only, `PRIMARY_UNLOCKS` covers the 71 primary weapon instance GUIDs across 11 categories in
+  `GameConfigurations/CustomGamesWeaponSettings` (asset instance `5b6c05d0-deb3-3a76-b704-7615e8412748`).
+  Entries are the normalized `WeaponUnlockGuids` grouped by `Dependency`. An explicit runtime mapping always wins.
+  A missing mapping uses the matching runtime category row when available, including its inverted and additional
+  dependencies. Visible conflicts still apply. The plugin logs counts for native mappings, missing primary mappings
+  and conflicts each time it rebuilds the index.
+- The index contains no enabled flags. Each deployment checks the current server snapshot, so enabling a single
+  category after a melee-only round restores eligible primaries even if handguns remain disabled. A class with
+  no eligible primary keeps an empty primary slot. The plugin never expands a kit's candidate list.
+- Unidentified primaries require all primary switches, including `EnableWeaponsForAll`, to be enabled.
+  Sidearm and melee slots use their own switches. Unidentified gadgets require every gadget switch.
+  Direct queries without a slot retain native behavior for unlisted GUIDs.
 - [Loadout.lua](../Server/Loadout.lua) filters all weapon-table parts, including fixed equipment and melee.
   Existing random choice preferences apply within the remaining legal candidates.
 - Empty choices use the kit's own `No...` entry or the common `NoPrimaryWeapon`, `NoSecondaryWeapon`, `NoGadget1`,
@@ -51,8 +59,7 @@ This integration adds the checks needed by the plugin's own class selection and 
 
 Infantry, native transport deployment, Firestorm, tanker and pilot paths share the same loadout builder.
 A missing settings API, incomplete settings, missing dependency asset or missing required safe replacement prevents
-deployment. The warning is limited until the settings recover. A missing GUID collection uses the conservative
-slot-level allowlist described above, rather than an unchecked loadout.
+deployment. The warning is limited until the settings recover.
 
 ## Melee-only combat
 
@@ -68,9 +75,13 @@ without a firearm. The swing still locks movement during its animation. The bot 
 
 ## Completed offline verification
 
-[The regression runner](../Tests/run_server_rules.py) compiles 76 plugin modules and executes 350 assertions against
+[The regression runner](../Tests/run_server_rules.py) compiles 76 plugin modules and executes 535 assertions against
 the actual modules. Coverage includes every reflected category, six classes, both teams, native dependency semantics,
 fixed items, all six empty assets, Firestorm, native infantry spawning, crew spawning, bundle-loading rule changes,
 unavailable APIs, delayed assets, saved-draft versus next-round behavior, melee pursuit, attack timing,
 objective priority and switching back to a firearm on redeployment.
 The synthetic customization host deliberately retains omitted slots to reproduce V9's default-equipment behavior.
+The round tests enable each primary category independently with sidearms disabled, then disable primaries again.
+Separate offline comparisons against the stock data covered all 2,048 combinations of the 11 primary switches
+for 71 unlocks with full, partial and hidden GUID lists. The US Assault kit's primary, sidearm and melee candidates
+also passed six consecutive simulated rounds in each of these three cases.

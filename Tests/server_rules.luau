@@ -228,6 +228,100 @@ end
 print('PASS deployment fallback when reflected GUID collections are unavailable')
 
 do
+    local rules, loadout = boot()
+    -- One real unlock per primary category. Use identical names to rule out name matching.
+    local samples = {
+        [2] = '7973fbf1-8051-40a9-92a0-2a0b87d00179',
+        [5] = '35b148f6-7476-425e-8b90-f7ba8c27a2ce',
+        [6] = '8aaa5951-4c5d-4e5d-93a3-dddd366d3c03',
+        [7] = '1635389e-95a2-4392-af67-836c0ba82f11',
+        [8] = '5ffe8517-36f8-4873-bd90-aaf2b9ecbe73',
+        [11] = '8555306c-2203-4fc2-b045-f9fa3108682e',
+        [12] = '950a256a-8bfc-4576-ab7c-67af321849eb',
+        [13] = '4342f216-3c82-424e-b9ba-dcc92cc5c81f',
+        [14] = 'bffa22da-685e-4376-a11a-ed3e3e91a419',
+        [15] = 'cc34214e-9e12-4ad4-ab3d-ab16239bc103',
+        [16] = '1f42e46e-603b-4325-aa42-31b86210d47c',
+    }
+    local candidates = { weapon('weapons/U_AssaultRifle', nil) }
+    local byCategory = {}
+    groups = { { Dependency = 1 } }
+    for category, id in pairs(samples) do
+        local item = weapon('weapons/opaque', nil)
+        item.instanceGuid = { Value = 'Guid{' .. id:upper() .. '}' }
+        byCategory[category] = item
+        table.insert(candidates, item)
+        table.insert(groups, { Dependency = category })
+    end
+    local pistol, knife = weapon('pistol', nil), weapon('knife', nil)
+    kit('Gameplay/Kits/CombatRoles/AlliedAssault_Base', { [0] = candidates, [1] = { pistol }, [7] = { knife } })
+    local spawner, b = host.require('BotSpawner'), bot(1)
+    local function deploy()
+        spawner.OnLevelLoaded()
+        check(spawner.SelectKit(b), 'next round accepts the kit')
+        local plan = b.pendingLoadout
+        loadout.Apply(b, { ApplyCustomization = noop }, plan)
+        check(equipped(plan, 1).Name:find('NoSecondaryWeapon') and equipped(plan, 7) == knife,
+            'sidearm stays disabled and melee stays equipped')
+        return plan
+    end
+    for _, field in ipairs(fields) do settings[field] = 0 end
+    settings.EnableMeleeWeapons = 1
+    local first = deploy()
+    check(b.meleeOnly and equipped(first, 0).Name:find('NoPrimaryWeapon'), 'first round is melee only')
+    for category, expected in pairs(byCategory) do
+        local field = fields[category]
+        settings[field] = 1
+        local nextRound = deploy()
+        check(equipped(nextRound, 0) == expected and not b.meleeOnly, field .. ' restores the primary')
+        for _, item in ipairs(candidates) do
+            check(rules.WeaponAllowed(nextRound.snapshot, item, 0) == (item == expected),
+                field .. ' permits only the matching primary')
+        end
+        settings[field] = 0
+    end
+    local last = deploy()
+    check(b.meleeOnly and equipped(last, 0).Name:find('NoPrimaryWeapon'), 'disabling primaries again clears the slot')
+    settings.EnableAssaultRifles, settings.EnableSemiAutoRifle = 1, 1
+    local mixed = deploy()
+    local pick = equipped(mixed, 0)
+    check((pick == byCategory[15] or pick == byCategory[7]) and not b.meleeOnly, 'partial primary selection')
+    check(not rules.WeaponAllowed(mixed.snapshot, byCategory[15], 1), 'primary fallback is limited to slot zero')
+    check(not rules.WeaponAllowed(mixed.snapshot, candidates[1], 0), 'a plausible name cannot unlock an unknown GUID')
+end
+print('PASS partial primary re-enables over consecutive rounds with hidden GUID lists')
+
+do
+    local rules = boot()
+    local item = weapon('weapons/opaque', nil)
+    item.instanceGuid = 'cc34214e-9e12-4ad4-ab3d-ab16239bc103'
+    settings.EnableShotguns = false
+    check(rules.WeaponAllowed(rules.Get(), item, 0), 'partially visible lists still classify missing primaries')
+    groups = { { Dependency = 2, WeaponUnlockGuids = { item.instanceGuid } } }
+    rules.Reset()
+    check(not rules.WeaponAllowed(rules.Get(), item, 0), 'explicit native classification overrides the fallback')
+    groups = { { Dependency = 15, InvertedDependency = 3,
+        AdditionalDependencies = { { WeaponUnlockGuids = { item.instanceGuid }, DependsOnAnyOfThese = { 2, 9 } } } } }
+    rules.Reset()
+    check(not rules.WeaponAllowed(rules.Get(), item, 0), 'hidden membership preserves an inverted dependency')
+    settings.EnableHandguns, settings.EnableGadgets = false, false
+    check(not rules.WeaponAllowed(rules.Get(), item, 0), 'hidden membership preserves additional dependencies')
+    settings.EnableGadgets = true
+    check(rules.WeaponAllowed(rules.Get(), item, 0), 'satisfying both dependencies restores the primary')
+    local unknown = weapon('weapons/unknown', nil)
+    groups = { { Dependency = 3, IncompatibleWeaponUnlockGuids = { item.instanceGuid, unknown.instanceGuid } } }
+    settings.EnableHandguns = true
+    rules.Reset()
+    check(not rules.WeaponAllowed(rules.Get(), item, 0), 'visible conflicts still apply without direct GUID lists')
+    settings.EnableHandguns = false
+    check(rules.WeaponAllowed(rules.Get(), item, 0), 'clearing the conflict restores the primary')
+    check(not rules.WeaponAllowed(rules.Get(), unknown, 0), 'a conflict alone cannot classify an unknown primary')
+    settings.EnableAssaultRifles = false
+    check(not rules.WeaponAllowed(rules.Get(), item, 0), 'an inactive conflict cannot bypass a primary ban')
+end
+print('PASS partial native lists, native overrides and independent conflicts')
+
+do
     local rules = boot()
     settings = { EnableMeleeWeapons = '1', EnableShotguns = '0', Kit1Enabled = 1 }
     local allClassWeapon = weapon('all-class/opaque', 2)
