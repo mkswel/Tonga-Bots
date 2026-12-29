@@ -54,10 +54,23 @@ A missing settings API, incomplete settings, missing dependency asset or missing
 deployment. The warning is limited until the settings recover. A missing GUID collection uses the conservative
 slot-level allowlist described above, rather than an unchecked loadout.
 
+## Melee-only combat
+
+[Loadout.lua](../Server/Loadout.lua) records which slots received real items before adding empty placeholders.
+Outside Firestorm, a real melee weapon with neither a primary nor a sidearm enables melee pursuit for that life.
+Reloads, empty magazines and missing ammo readings do not change this decision.
+
+[Combat.lua](../Server/Combat/Combat.lua) uses the existing moving-target navigator for visible infantry within
+20 m horizontally. Objective interactions and revives keep their priority. Distant, unreachable, out-of-bounds
+or lost targets leave movement to the current order. Within 2.2 m and a vertical offset of at most 1.4 m,
+the bot turns toward the target and [Melee.lua](../Server/Combat/Melee.lua) can trigger the normal attack
+without a firearm. The swing still locks movement during its animation. The bot can move again during cooldown.
+
 ## Completed offline verification
 
-[The regression runner](../Tests/run_server_rules.py) compiles 76 plugin modules and executes 326 assertions against
+[The regression runner](../Tests/run_server_rules.py) compiles 76 plugin modules and executes 350 assertions against
 the actual modules. Coverage includes every reflected category, six classes, both teams, native dependency semantics,
 fixed items, all six empty assets, Firestorm, native infantry spawning, crew spawning, bundle-loading rule changes,
-unavailable APIs, delayed assets and saved-draft versus next-round behavior.
+unavailable APIs, delayed assets, saved-draft versus next-round behavior, melee pursuit, attack timing,
+objective priority and switching back to a firearm on redeployment.
 The synthetic customization host deliberately retains omitted slots to reproduce V9's default-equipment behavior.

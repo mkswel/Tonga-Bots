@@ -382,6 +382,107 @@ do
 end
 print('PASS melee-only server rules keep bots deployable with empty restricted slots')
 
+-- Follow the applied kit through the actual combat decision, aim, swing and post-movement switch check.
+do
+    local rules, loadout = boot()
+    local k = kit('kit/infantry', { [0] = { weapon('rifle', 15) }, [1] = { weapon('pistol', 3) },
+        [7] = { weapon('knife', 1) } })
+    local b = bot(1)
+    b.move = { forward = 0, strafe = 0 }
+    b.steer = { viewYaw = 0, viewPitch = 0, water = {} }
+    local transform = { trans = vector.create(0, 0, 0) }
+    local soldier = { isValid = true, worldTransform = transform, ApplyCustomization = noop,
+        weaponsComponent = { currentWeaponSlot = 7, weapons = {} } }
+    local target = { id = 2, pose = 0, position = vector.create(10, 0, 0) }
+    local visible = true
+    modules.Targeting = { TakeHits = noop, Update = function(_, state)
+        state.targetVisible = visible
+        return visible and target or nil
+    end }
+    modules.Perception = { EyeHeight = function() return 1.6 end, ChestHeight = function() return 1.3 end }
+    modules.Steering = { EnsureView = function() return 1, 0 end }
+    modules.Cover = { NewState = function() return { active = false } end }
+    modules.Grenades = { NewState = function() return { timer = 0 } end, Update = no, Consider = no }
+    modules.AntiTank = { NewState = function() return {} end, Update = noop, Busy = no }
+    modules.GameMode.HasPlantObjectives = no
+    modules.Rush = { StopPushing = noop }
+    local owner = { gear = no, revive = no, reviveUnderFire = no, commit = no }
+    local combat = host.require('Combat')
+    local melee = host.require('Melee')
+    local function deploy(primary, sidearm, knife, firestorm)
+        settings.EnableAssaultRifles, settings.EnableHandguns, settings.EnableMeleeWeapons = primary, sidearm, knife
+        loadout.Apply(b, soldier, loadout.Build(k, 'Assault', firestorm, rules.Get()))
+        combat.Reset(b)
+    end
+    local function tick()
+        modules.Clock.now += 0.1
+        b.action = { selectWeapon = 0 }
+        local decision, goal, sprint = combat.Update(b, 0.1, soldier, transform, {}, nil, owner)
+        combat.AfterMovement(b, soldier, 0.1)
+        melee.ApplyInputLock(b, false)
+        return decision, goal, sprint
+    end
+
+    deploy(false, false, true, false)
+    local decision, goal, sprint = tick()
+    check(decision == 'navigate' and goal == target.position and sprint, 'knife bot closes on visible infantry at 10 m')
+    check(not b.action.fire and not b.action.melee and b.action.selectWeapon == 0, 'no gun inputs while closing')
+    owner.commit = yes
+    check(tick() == 'owned', 'objective interaction takes priority over a melee pursuit')
+    owner.commit = no
+    owner.reviveUnderFire = yes
+    check(tick() == 'owned', 'reviving a teammate still has priority')
+    owner.reviveUnderFire = no
+    target.inVehicle = true
+    check(tick() == 'order', 'ignore vehicle occupants')
+    target.inVehicle = false
+    b.steer.water.swimming = true
+    check(tick() == 'order', 'swimming bot keeps its route')
+    b.steer.water.swimming = false
+    b.nav = { unreachableOther = target.position, unreachableOtherAt = modules.Clock.now }
+    check(tick() == 'order', 'unreachable target leaves the objective in control')
+    b.nav = nil
+    host.Game.IsOutsideCombatArea = yes
+    check(tick() == 'order', 'never chase outside the combat area')
+    host.Game.IsOutsideCombatArea = no
+    target.position = vector.create(30, 0, 0)
+    check(tick() == 'order', 'distant enemy does not pull a melee bot off the objective')
+    visible = false
+    b.combat.lastSeen, b.combat.lastSeenTimer = target.position, 3
+    check(tick() == 'order', 'losing sight resumes the order without watching an empty firing lane')
+    visible = true
+    target.position = vector.create(1.5, 3, 0)
+    check(tick() == 'order' and not b.action.melee, 'no cross-floor melee hold')
+    target.position = vector.create(0, 0, 1.5)
+    check(tick() == 'hold' and not b.action.melee and b.steer.viewYaw ~= 0, 'turn before striking')
+    target.position = vector.create(1.5, 0, 0)
+    check(tick() == 'hold' and b.action.melee and melee.IsLocked(b), 'swing with slot 7 and no live gun')
+    check(tick() == 'hold' and not b.action.melee, 'animation lock does not repeat the tap')
+    modules.Clock.now += 1.2
+    check(tick() == 'order' and not b.action.melee, 'keep moving during the cooldown after a swing')
+    modules.Clock.now += 1.5
+    check(tick() == 'order' and not b.action.melee, 'same target has a longer cooldown')
+    modules.Clock.now += 3
+    soldier.weaponsComponent.currentWeapon = { primaryAmmo = 0 }
+    check(tick() == 'hold' and b.action.melee, 'a later swing works with a zero-ammo melee component')
+
+    deploy(true, false, true, false)
+    check(not b.meleeOnly and b.rulesMelee, 'primary restores gun combat even with no ammo reading')
+    local aim = { horizontal = 1.5 }
+    check(not melee.TryAttack(b, b.combat, {}, soldier, target, aim, nil), 'missing gun reading does not trigger a swing')
+    deploy(false, true, true, false)
+    check(not b.meleeOnly and b.rulesMelee, 'sidearm alone keeps gun combat')
+    check(melee.TryAttack(b, b.combat, {}, soldier, target, aim, { slot = 1, loaded = 0 }),
+        'empty sidearm still allows the ordinary emergency melee attack')
+    deploy(false, false, false, false)
+    check(not b.meleeOnly and not melee.TryAttack(b), 'empty melee slot never enables a swing')
+    deploy(false, false, true, true)
+    check(not b.meleeOnly and b.rulesMelee, 'Firestorm retains its separate melee path')
+    check(melee.TryFirestormAttack(b, b.combat, {}, soldier, target, aim, nil) and b.melee.lockReason == 'firestorm',
+        'Firestorm still strikes with no firearm data')
+end
+print('PASS melee-only pursuit, attack, objective priority and equipment changes')
+
 do
     local rules = boot()
     for class, index in pairs(classes) do

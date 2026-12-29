@@ -86,6 +86,7 @@ function Loadout.Build(kit, class, firestorm, snapshot)
         randomized[slot] = true
     end
     local names, summary = {}, {}
+    local hasFirearm, hasMelee = false, false
     local parts = kit.WeaponTable and kit.WeaponTable.UnlockParts
     if not parts or #parts == 0 then
         return nil
@@ -103,7 +104,6 @@ function Loadout.Build(kit, class, firestorm, snapshot)
                     -- attached to their GUID. They do not grant a weapon to the bot.
                     empty = empty or weapon
                 elseif usable(weapon) and ServerRules.WeaponAllowed(snapshot, weapon, slot) then
-                    local name = nameOf(weapon)
                     if not firestorm or slot == 7 then
                         table.insert(options, weapon)
                     end
@@ -114,6 +114,13 @@ function Loadout.Build(kit, class, firestorm, snapshot)
             local pick = nil
             if #options > 0 then
                 pick = pickOption(options, class, slot, randomized[slot] == true)
+                -- Count real choices before inserting the inert No... assets. Ammo readings
+                -- can disappear during a weapon switch and must never decide the role.
+                if slot == 0 or slot == 1 then
+                    hasFirearm = true
+                elseif slot == 7 then
+                    hasMelee = true
+                end
             end
             pick = pick or empty or emptyWeapon(slot, snapshot)
             if not pick then
@@ -128,16 +135,17 @@ function Loadout.Build(kit, class, firestorm, snapshot)
         end
     end
     -- ApplyCustomization in V9 ignores removeAllExistingWeapons and activeSlot. The explicit No... entries matter.
-    customization.activeSlot = firestorm and WeaponSlot.WeaponSlot_7 or WeaponSlot.WeaponSlot_0
+    local meleeOnly = hasMelee and not hasFirearm and not firestorm
+    customization.activeSlot = (firestorm or meleeOnly) and WeaponSlot.WeaponSlot_7 or WeaponSlot.WeaponSlot_0
     return { customization = customization, names = names, summary = table.concat(summary, ' '),
+        hasMelee = hasMelee, meleeOnly = meleeOnly,
         snapshot = snapshot, kit = kit, class = class, firestorm = firestorm }
 end
 
 function Loadout.Apply(bot, soldier, plan)
     soldier:ApplyCustomization(plan.customization)
     bot.loadoutNames = plan.names
-    local melee = plan.names[7]
-    bot.rulesMelee = melee ~= nil and not (melee:match('[^/]+$') or ''):find('^No')
+    bot.rulesMelee, bot.meleeOnly = plan.hasMelee, plan.meleeOnly
 end
 
 return Loadout
