@@ -208,6 +208,26 @@ end
 print('PASS fail-closed fallback for unknown equipment GUIDs')
 
 do
+    local rules, loadout = boot()
+    -- Keep the real dependency rows but omit their GUID collections. This is
+    -- the reflected TONGA shape that previously paused every bot deployment.
+    groups = { { Dependency = 1, InvertedDependency = 0, AdditionalDependencies = {} } }
+    local melee = weapon('fallback/melee', nil)
+    local primary = weapon('fallback/primary', nil)
+    local k = kit('kit/dependency-fallback', { [0] = { primary }, [7] = { melee } })
+    local snapshot = rules.Get()
+    check(snapshot ~= nil, 'missing reflected GUID collections still produce a snapshot')
+    check(loadout.Build(k, 'Assault', false, snapshot) ~= nil, 'missing reflected GUID collections keep deployment available')
+    settings.EnableMeleeWeapons = false
+    settings.EnableAssaultRifles = false
+    local restricted = loadout.Build(k, 'Assault', false, rules.Get())
+    check(restricted ~= nil and equipped(restricted, 0).Name:find('NoPrimaryWeapon')
+        and equipped(restricted, 7).Name:find('NoMeleeWeapon'),
+        'slot fallback fails closed when categories are disabled')
+end
+print('PASS deployment fallback when reflected GUID collections are unavailable')
+
+do
     local rules = boot()
     settings = { EnableMeleeWeapons = '1', EnableShotguns = '0', Kit1Enabled = 1 }
     local allClassWeapon = weapon('all-class/opaque', 2)

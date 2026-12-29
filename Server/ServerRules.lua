@@ -26,6 +26,7 @@ local GADGET_FIELDS = {
     'EnableBuildTools', 'EnableReinforcementGadget',
 }
 local dependencies, incompatible, current = nil, nil, nil
+local dependencyFallback = false
 local revision, warned = 0, false
 local lastAppliedLogRevision = 0
 
@@ -65,6 +66,14 @@ local function reflectedProperty(object, name)
     if name == 'incompatibleWeaponUnlockGuids' then return object.incompatibleWeaponUnlockGuids end
     if name == 'IncompatibleWeaponUnlockGuidsArray' then return object.IncompatibleWeaponUnlockGuidsArray end
     if name == 'incompatibleWeaponUnlockGuidsArray' then return object.incompatibleWeaponUnlockGuidsArray end
+    if name == 'WeaponUnlockGuidsList' then return object.WeaponUnlockGuidsList end
+    if name == 'weaponUnlockGuidsList' then return object.weaponUnlockGuidsList end
+    if name == 'UnlockGuids' then return object.UnlockGuids end
+    if name == 'unlockGuids' then return object.unlockGuids end
+    if name == 'WeaponGuids' then return object.WeaponGuids end
+    if name == 'weaponGuids' then return object.weaponGuids end
+    if name == 'm_WeaponUnlockGuids' then return object.m_WeaponUnlockGuids end
+    if name == 'm_IncompatibleWeaponUnlockGuids' then return object.m_IncompatibleWeaponUnlockGuids end
     if name == 'count' then return object.count end
     if name == 'Count' then return object.Count end
     if name == 'length' then return object.length end
@@ -103,6 +112,21 @@ local function reflectedProperty(object, name)
     if name == 'Kit4Enabled' then return object.Kit4Enabled end
     if name == 'Kit5Enabled' then return object.Kit5Enabled end
     if name == 'Kit6Enabled' then return object.Kit6Enabled end
+    -- Some TONGA builds expose collection fields through the userdata metatable
+    -- instead of the generated direct-field table. Calling __index explicitly
+    -- keeps that path available without relying on dynamic userdata indexing.
+    local metaOk, meta = pcall(getmetatable, object)
+    if metaOk and type(meta) == 'table' then
+        local index = rawget(meta, '__index')
+        if type(index) == 'function' then
+            local indexOk, value = pcall(index, object, name)
+            if indexOk then
+                return value
+            end
+        elseif type(index) == 'table' then
+            return rawget(index, name)
+        end
+    end
     return nil
 end
 
@@ -198,6 +222,31 @@ local function collectionLength(value)
     return nil
 end
 
+local function callCollectionMethod(value, names, ...)
+    local argumentCount = select('#', ...)
+    local argument = argumentCount > 0 and select(1, ...) or nil
+    for _, name in ipairs(names) do
+        local methodOk, method = pcall(function()
+            return property(value, name)
+        end)
+        if methodOk and type(method) == 'function' then
+            local callOk, result = pcall(function()
+                return argumentCount > 0 and method(value, argument) or method(value)
+            end)
+            if callOk and result ~= nil then
+                return result, true
+            end
+            callOk, result = pcall(function()
+                return argumentCount > 0 and method(argument) or method()
+            end)
+            if callOk and result ~= nil then
+                return result, true
+            end
+        end
+    end
+    return nil, false
+end
+
 -- Reflected Frostbite arrays have appeared as normal Lua arrays, zero-based
 -- userdata arrays and keyed maps across TONGA runtime builds. Materialize the
 -- values before processing them so a shape change cannot make every dependency
@@ -247,6 +296,28 @@ local function eachValue(value, callback)
                         end
                     end
                 end)
+            end
+        end
+    end
+    if #values == 0 then
+        local length, found = callCollectionMethod(value,
+            { 'count', 'Count', 'length', 'Length', 'size', 'Size', 'getCount', 'GetCount' })
+        if found and type(length) == 'number' and length > 0 then
+            for index = 0, length - 1 do
+                local item, itemFound = callCollectionMethod(value,
+                    { 'get', 'Get', 'at', 'At', 'item', 'Item', 'getItem', 'GetItem' }, index)
+                if itemFound and item ~= nil then
+                    table.insert(values, item)
+                end
+            end
+            if #values == 0 then
+                for index = 1, length do
+                    local item, itemFound = callCollectionMethod(value,
+                        { 'get', 'Get', 'at', 'At', 'item', 'Item', 'getItem', 'GetItem' }, index)
+                    if itemFound and item ~= nil then
+                        table.insert(values, item)
+                    end
+                end
             end
         end
     end
@@ -445,7 +516,12 @@ local function readDatabase()
         count += 1
     end
     if count == 0 then
-        return false, 'weapon dependency list contains no GUIDs (' .. describe(rules)
+        -- The asset and its category rows are present, but this TONGA build does
+        -- not expose the GUID collection through Lua. Keep deployment safe with
+        -- a slot-level allowlist instead of blocking every bot indefinitely.
+        dependencies, incompatible = {}, {}
+        dependencyFallback = true
+        return true, 'weapon dependency GUIDs unavailable (' .. describe(rules)
             .. '; entries=' .. tostring(ruleCount) .. '; samples=' .. table.concat(samples, ' | ') .. ')'
     end
     dependencies, incompatible = byGuid, conflicts
@@ -499,6 +575,7 @@ end
 
 function ServerRules.Reset()
     dependencies, incompatible, current = nil, nil, nil
+    dependencyFallback = false
     warned = false
     lastAppliedLogRevision = 0
     revision += 1
@@ -534,6 +611,9 @@ function ServerRules.Get()
             if not loaded then
                 failure = reason
                 return nil
+            end
+            if dependencyFallback then
+                Log.Notice('Weapon dependency GUIDs are unavailable; using conservative slot-level equipment rules')
             end
         end
         local values = {}

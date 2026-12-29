@@ -6,8 +6,10 @@
 `Settings:Get('SyncedBFSettings', 'EnableShotguns')` and `Settings:Get('SyncedBFSettings', 'Kit1Enabled')`, when a bot
 deploys. A dotted key such as `SyncedBFSettings.EnableShotguns` is not a group name and produces an unknown-group
 warning. The plugin keeps the native BFV category and kit field names, accepts sparse settings and boolean values as
-booleans or `0` / `1` flags. If a setting or weapon dependency lookup fails, deployment stays paused and the plugin logs
-the failing field or operation with the exception message, without retaining an absolute script path.
+booleans or `0` / `1` flags. If the settings API or dependency asset lookup fails, deployment stays paused and the plugin
+logs the failing field or operation with the exception message, without retaining an absolute script path. When the
+asset is present but a TONGA build hides its GUID collection, the plugin keeps deployment available with a conservative
+slot-level allowlist and never treats an unknown weapon as legal after a category is disabled.
 The existing TONGA reflection interface supplies the applied BFV settings. Equipment groups come from the loaded
 `GameConfigurations/CustomGamesWeaponSettings` asset. The plugin resolves each weapon's reflected GUID, accepting the
 field casing, UUID string forms and normal, zero-based or keyed reflected collections exposed by different TONGA builds.
@@ -49,11 +51,12 @@ This integration adds the checks needed by the plugin's own class selection and 
 
 Infantry, native transport deployment, Firestorm, tanker and pilot paths share the same loadout builder.
 A missing settings API, incomplete settings, missing dependency asset or missing required safe replacement prevents
-deployment. The warning is limited until the settings recover. The plugin does not fall back to an unchecked loadout.
+deployment. The warning is limited until the settings recover. A missing GUID collection uses the conservative
+slot-level allowlist described above, rather than an unchecked loadout.
 
 ## Completed offline verification
 
-[The regression runner](../Tests/run_server_rules.py) compiles 76 plugin modules and executes 323 assertions against
+[The regression runner](../Tests/run_server_rules.py) compiles 76 plugin modules and executes 326 assertions against
 the actual modules. Coverage includes every reflected category, six classes, both teams, native dependency semantics,
 fixed items, all six empty assets, Firestorm, native infantry spawning, crew spawning, bundle-loading rule changes,
 unavailable APIs, delayed assets and saved-draft versus next-round behavior.

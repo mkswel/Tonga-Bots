@@ -105,7 +105,9 @@ explicitly emptied, including melee weapons. Firestorm keeps its melee-only depl
 
 In Tonga-Pilot, save the server rules and select **Start next round** to apply them. Bots read the game's active
 rules when deploying. Saving a draft leaves the current round and living bots' equipment unchanged.
-If the runtime cannot provide the equipment rules or a safe empty slot, bots wait to deploy and report the reason.
+If the runtime cannot provide the settings, dependency asset or a safe empty slot, bots wait to deploy and report the
+reason. If the dependency asset is present but its GUID collection is hidden by the runtime, the plugin uses a
+conservative slot-level fallback so bots can deploy without reintroducing disabled categories.
 
 ## Known issues
 
