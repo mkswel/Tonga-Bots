@@ -58,10 +58,19 @@ local function boot()
         Driving = { Walled = no, Adopt = noop }, Flying = { LostOnSpawn = no, Adopt = noop },
     }
     host = setmetatable({
-        Settings = { Get = function(_, group, name)
-            assert(group == 'SyncedBFSettings' and type(name) == 'string', 'Settings:Get expects group and field')
-            local field = name
-            return settings[field]
+        Settings = { Get = function(first, second, third)
+            local group, name
+            if first == host.Settings then
+                group, name = second, third
+            else
+                group, name = first, second
+            end
+            assert(group == 'SyncedBFSettings', 'Settings:Get expects SyncedBFSettings group')
+            if name == nil then
+                return settings
+            end
+            assert(type(name) == 'string', 'Settings:Get expects a field name')
+            return settings[name]
         end },
         ResourceManager = { SearchForDataContainer = function(_, name)
             if name == 'GameConfigurations/CustomGamesWeaponSettings' then
@@ -132,7 +141,7 @@ local function bot(team)
     return { player = player, name = 'rules-test', spawnedOnLevel = true, ResetLife = noop }
 end
 
--- Every reflected category independently disables its GUID members. Asset names deliberately convey no category.
+-- Every native SyncedBFSettings category independently disables its GUID members.
 for category, field in ipairs(fields) do
     local rules = boot()
     local member = weapon('misleading/opaque', category)
@@ -145,17 +154,17 @@ for category, field in ipairs(fields) do
     check(rules.WeaponAllowed(after, unrelated), 'unlisted GUID follows native behavior')
     check(rules.WeaponAllowed(before, member), 'captured deployment snapshot stays immutable')
 end
-print('PASS all 24 category mappings and immutable applied snapshots')
+print('PASS SyncedBFSettings category mappings and immutable applied snapshots')
 
 do
     local rules = boot()
-    settings = { EnableMeleeWeapons = '1', EnableWeaponsForAll = '0', Kit1Enabled = 1 }
-    local allClassWeapon = weapon('all-class/opaque', 10)
+    settings = { EnableMeleeWeapons = '1', EnableShotguns = '0', Kit1Enabled = 1 }
+    local allClassWeapon = weapon('all-class/opaque', 2)
     local ordinaryWeapon = weapon('ordinary/opaque', 15)
     local snapshot = rules.Get()
     check(snapshot ~= nil, 'sparse settings with serialized flags are readable')
-    check(snapshot.EnableMeleeWeapons and not snapshot.EnableWeaponsForAll, 'serialized 1/0 flags are normalized')
-    check(snapshot.EnableShotguns and snapshot.Kit2Enabled, 'missing overrides use enabled defaults')
+    check(snapshot.EnableMeleeWeapons and not snapshot.EnableShotguns, 'serialized 1/0 flags are normalized')
+    check(snapshot.EnableHandguns and snapshot.Kit2Enabled, 'missing overrides use enabled defaults')
     check(rules.WeaponAllowed(snapshot, ordinaryWeapon), 'omitted weapon category keeps its native default')
     check(not rules.WeaponAllowed(snapshot, allClassWeapon), 'explicit disabled category remains enforced')
 end
@@ -204,11 +213,11 @@ print('PASS native dependency, inverted, additional, incompatible and GUID seman
 do
     local rules, loadout = boot()
     local rifle, pistol, melee = weapon('gun/opaque', 15), weapon('sidearm/opaque', 3), weapon('knife/opaque', 1)
-    local fixed = weapon('fixed/supply', 19)
+    local fixed = weapon('fixed/supply', 9)
     local k = kit('kit/test', { [0] = { rifle }, [1] = { pistol }, [3] = { fixed }, [7] = { melee } })
     local enabled = loadout.Build(k, 'Assault', false, rules.Get())
     check(equipped(enabled, 0) == rifle and equipped(enabled, 3) == fixed, 'random and fixed equipment enabled')
-    settings.EnableAssaultRifles, settings.EnableAmmoSupplyGadgets, settings.EnableMeleeWeapons = false, false, false
+    settings.EnableAssaultRifles, settings.EnableGadgets, settings.EnableMeleeWeapons = false, false, false
     local plan = loadout.Build(k, 'Assault', false, rules.Get())
     check(equipped(plan, 0).Name:find('NoPrimaryWeapon'), 'disabled primary explicitly emptied')
     check(equipped(plan, 1) == pistol, 'legal sidearm retained')
@@ -414,31 +423,33 @@ do
     host.Settings = { Get = function() error('unavailable') end }
     rules.Reset()
     check(rules.Get() == nil, 'reflection errors contained')
-    check(lastWarning:find('Settings:Get EnableMeleeWeapons failed (unavailable)', 1, true), 'settings failures include the field and error: ' .. tostring(lastWarning))
+    check(lastWarning:find('Settings:Get SyncedBFSettings/EnableMeleeWeapons failed (unavailable)', 1, true), 'settings failures include the field and error: ' .. tostring(lastWarning))
     check(not lastWarning:find('tonga%-bots%-rules%-'), 'settings diagnostics omit temporary absolute paths')
     host.Settings = setmetatable({}, { __index = function() error('getter lookup denied') end })
     rules.Reset()
     check(rules.Get() == nil and lastWarning:find('Settings.Get lookup failed'), 'settings getter lookup errors are identified')
     host.Settings = { Get = function(_, key) error('setting read denied: ' .. tostring(key)) end }
     rules.Reset()
-    check(rules.Get() == nil and lastWarning:find('Settings:Get EnableMeleeWeapons failed', 1, true), 'field read errors identify the settings field')
+    check(rules.Get() == nil and lastWarning:find('Settings:Get SyncedBFSettings/EnableMeleeWeapons failed', 1, true), 'field read errors identify the settings field')
     host.Settings = { Get = function(self, group, name)
         assert(self == host.Settings and group == 'SyncedBFSettings' and type(name) == 'string',
-            'method-style Settings:Get receives its owner, group and field')
-        return settings[name]
+            'method-style Settings:Get receives its owner, SyncedBFSettings group and field')
+        return settings.EnableMeleeWeapons
     end }
     rules.Reset()
     check(rules.Get() ~= nil, 'method-style Settings.Get is supported')
     host.Settings.Get = function(group, name)
-        assert(group == 'SyncedBFSettings' and type(name) == 'string', 'static Settings.Get receives group and field')
-        return settings[name]
+        assert(group == 'SyncedBFSettings' and type(name) == 'string', 'static Settings.Get receives SyncedBFSettings group and field')
+        return settings.EnableMeleeWeapons
     end
     rules.Reset()
     host.Settings.Get = function(group)
-        assert(group == 'SyncedBFSettings', 'group-only Settings.Get receives the group')
-        return settings
+        assert(group == 'SyncedBFSettings', 'group-only Settings.Get receives SyncedBFSettings')
+        return { EnableMeleeWeapons = false, EnableShotguns = false }
     end
-    check(rules.Get() ~= nil and rules.Get().EnableShotguns == true, 'group-returning Settings.Get is supported')
+    local grouped = rules.Get()
+    check(grouped ~= nil and not grouped.EnableMeleeWeapons and not grouped.EnableShotguns,
+        'group-returning Settings.Get is supported')
     groups = {}
     rules.Reset()
     check(rules.Get() == nil, 'missing dependency database pauses deployment')

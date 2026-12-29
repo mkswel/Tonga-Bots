@@ -1,4 +1,4 @@
--- Read the same SyncedBFSettings and GUID dependencies as BFV's native loadout validator.
+-- Read the applied BFV equipment rules and GUID dependencies as the native loadout validator does.
 -- Only plain Lua data survives a level change. No launcher files or network bridge are involved.
 
 local Log = require('Log')
@@ -60,50 +60,64 @@ local function readSetting(field)
         return nil, 'Settings.Get is unavailable'
     end
 
-    -- TONGA Settings:Get takes the group and field as separate arguments. Passing
-    -- a dotted key as the first argument makes the runtime look for a group named
-    -- "SyncedBFSettings.EnableShotguns" and always returns nil.
+    -- TONGA's native API uses the SyncedBFSettings group and one field name.
+    -- Passing a dotted key as the first argument makes it search for a group
+    -- named "SyncedBFSettings.EnableShotguns". Some builds also expose the
+    -- one-argument group object, so keep that fallback for sparse settings.
     local function scalar(value)
         local valueType = type(value)
         return value == nil or valueType == 'boolean' or valueType == 'number' or valueType == 'string'
     end
-    local function fromGroup(group)
-        if group == nil then
+    local group, name = 'SyncedBFSettings', field
+    local function fromGroup(groupValue)
+        if groupValue == nil then
             return nil, false
         end
         local ok, value = pcall(function()
-            return group[field]
+            return groupValue[name]
         end)
-        if ok and scalar(value) then
+        if ok and value ~= nil and scalar(value) then
+            return value, true
+        end
+        ok, value = pcall(function()
+            return groupValue[field]
+        end)
+        if ok and value ~= nil and scalar(value) then
             return value, true
         end
         return nil, false
     end
 
-    local methodOk, methodValue = pcall(getter, Settings, 'SyncedBFSettings', field)
-    if methodOk and scalar(methodValue) and methodValue ~= nil then
-        return methodValue
-    end
-    local staticOk, staticValue = pcall(getter, 'SyncedBFSettings', field)
+    local staticOk, staticValue = pcall(getter, group, name)
     if staticOk and scalar(staticValue) and staticValue ~= nil then
         return staticValue
+    end
+    local methodOk, methodValue = pcall(getter, Settings, group, name)
+    if methodOk and scalar(methodValue) and methodValue ~= nil then
+        return methodValue
     end
 
     -- Older TONGA builds expose the same API as Get(group), returning a settings
     -- object. Keep this fallback for those builds and for an unset field, where
     -- the two-argument form legitimately returns nil.
-    local groupMethodOk, groupMethod = pcall(getter, Settings, 'SyncedBFSettings')
+    local groupStaticOk, groupStatic = pcall(getter, group)
+    if groupStaticOk then
+        local value, found = fromGroup(groupStatic)
+        if found then
+            return value
+        end
+        if groupStatic ~= nil and not scalar(groupStatic) then
+            return nil
+        end
+    end
+    local groupMethodOk, groupMethod = pcall(getter, Settings, group)
     if groupMethodOk then
         local value, found = fromGroup(groupMethod)
         if found then
             return value
         end
-    end
-    local groupStaticOk, groupStatic = pcall(getter, 'SyncedBFSettings')
-    if groupStaticOk then
-        local value, found = fromGroup(groupStatic)
-        if found then
-            return value
+        if groupMethod ~= nil and not scalar(groupMethod) then
+            return nil
         end
     end
     if methodOk and scalar(methodValue) then
@@ -112,8 +126,8 @@ local function readSetting(field)
     if staticOk and scalar(staticValue) then
         return staticValue
     end
-    local reason = not methodOk and methodValue or not staticOk and staticValue or groupMethod
-    return nil, errorDetail('Settings:Get ' .. field, reason or 'setting is unavailable')
+    local reason = not staticOk and staticValue or not methodOk and methodValue or groupStatic
+    return nil, errorDetail('Settings:Get ' .. group .. '/' .. name, reason or 'setting is unavailable')
 end
 
 local function readDatabase()
@@ -209,7 +223,7 @@ function ServerRules.Get()
             end
             local value = booleanSetting(rawValue)
             if value == nil then
-                failure = 'unsupported SyncedBFSettings value for ' .. field
+                failure = 'unsupported server setting value for ' .. field
                 return nil
             end
             values[field] = value
@@ -222,7 +236,7 @@ function ServerRules.Get()
             end
             local value = booleanSetting(rawValue)
             if value == nil then
-                failure = 'unsupported SyncedBFSettings value for ' .. field
+                failure = 'unsupported server setting value for ' .. field
                 return nil
             end
             values[field] = value
@@ -231,7 +245,7 @@ function ServerRules.Get()
     end)
     if not ok then
         snapshot = nil
-        failure = 'reading SyncedBFSettings or weapon dependencies failed'
+        failure = 'reading server equipment settings or weapon dependencies failed'
     end
     if not snapshot then
         current = nil
@@ -251,7 +265,7 @@ function ServerRules.Get()
         current = snapshot
         if lastAppliedLogRevision ~= revision then
             lastAppliedLogRevision = revision
-            Log.Info(string.format('Applied server equipment rules revision %d (disabled: %s)', revision, disabledSummary(snapshot)))
+            Log.Notice(string.format('Applied server equipment rules revision %d (disabled: %s)', revision, disabledSummary(snapshot)))
         end
     end
     warned = false

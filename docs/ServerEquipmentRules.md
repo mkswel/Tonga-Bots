@@ -2,12 +2,12 @@
 
 ## Rule source and application timing
 
-[ServerRules.lua](../Server/ServerRules.lua) reads each applied field through the documented
-`Settings:Get('SyncedBFSettings', '<field>')` method when a bot deploys. Passing a dotted key as the group name makes
-TONGA report an unknown settings group, so the group and field are kept as separate arguments. The API can return only
-explicit overrides, so an omitted weapon-category or kit switch uses the game's enabled default. Boolean values are
-accepted as booleans or `0` / `1` flags. If a setting or weapon dependency lookup fails, deployment stays paused and the
-plugin logs the failing field or operation with the exception message, without retaining an absolute script path.
+[ServerRules.lua](../Server/ServerRules.lua) reads each applied field through TONGA's native settings API, for example
+`Settings:Get('SyncedBFSettings', 'EnableShotguns')` and `Settings:Get('SyncedBFSettings', 'Kit1Enabled')`, when a bot
+deploys. A dotted key such as `SyncedBFSettings.EnableShotguns` is not a group name and produces an unknown-group
+warning. The plugin keeps the native BFV category and kit field names, accepts sparse settings and boolean values as
+booleans or `0` / `1` flags. If a setting or weapon dependency lookup fails, deployment stays paused and the plugin logs
+the failing field or operation with the exception message, without retaining an absolute script path.
 The existing TONGA reflection interface supplies the applied BFV settings. Equipment groups come from the loaded
 `GameConfigurations/CustomGamesWeaponSettings` asset. The plugin uses each weapon's `instanceGuid` to resolve its group.
 It preserves the native database's classification of firearms, explosives, grenades, supplies, tools and other gadgets.
@@ -48,7 +48,7 @@ deployment. The warning is limited until the settings recover. The plugin does n
 
 ## Completed offline verification
 
-[The regression runner](../Tests/run_server_rules.py) compiles 76 plugin modules and executes 301 assertions against
+[The regression runner](../Tests/run_server_rules.py) compiles 76 plugin modules and executes 319 assertions against
 the actual modules. Coverage includes every reflected category, six classes, both teams, native dependency semantics,
 fixed items, all six empty assets, Firestorm, native infantry spawning, crew spawning, bundle-loading rule changes,
 unavailable APIs, delayed assets and saved-draft versus next-round behavior.
