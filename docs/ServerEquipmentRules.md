@@ -10,7 +10,8 @@ booleans or `0` / `1` flags. If a setting or weapon dependency lookup fails, dep
 the failing field or operation with the exception message, without retaining an absolute script path.
 The existing TONGA reflection interface supplies the applied BFV settings. Equipment groups come from the loaded
 `GameConfigurations/CustomGamesWeaponSettings` asset. The plugin resolves each weapon's reflected GUID, accepting the
-field casing and UUID string forms exposed by different TONGA builds. It preserves the native database's classification
+field casing, UUID string forms and normal, zero-based or keyed reflected collections exposed by different TONGA builds.
+It preserves the native database's classification
 of firearms, explosives, grenades, supplies, tools and other gadgets.
 
 Tonga-Pilot saves edits locally, then submits the server settings with its **Start next round** request.
@@ -52,7 +53,7 @@ deployment. The warning is limited until the settings recover. The plugin does n
 
 ## Completed offline verification
 
-[The regression runner](../Tests/run_server_rules.py) compiles 76 plugin modules and executes 322 assertions against
+[The regression runner](../Tests/run_server_rules.py) compiles 76 plugin modules and executes 323 assertions against
 the actual modules. Coverage includes every reflected category, six classes, both teams, native dependency semantics,
 fixed items, all six empty assets, Firestorm, native infantry spawning, crew spawning, bundle-loading rule changes,
 unavailable APIs, delayed assets and saved-draft versus next-round behavior.
