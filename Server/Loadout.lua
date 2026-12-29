@@ -6,12 +6,15 @@ local Log = require('Log')
 local Loadout = {}
 local EMPTY_NAMES = { [0] = 'NoPrimaryWeapon', [1] = 'NoSecondaryWeapon', [2] = 'NoGadget1',
     [5] = 'NoGadget2', [6] = 'NoGrenadeWeapon', [7] = 'NoMeleeWeapon' }
+local function nameOf(weapon)
+    return ServerRules.AssetName(weapon)
+end
 local function isEmptyChoice(weapon)
-    return ((tostring(weapon.Name):match('[^/]+$') or ''):find('^No') ~= nil)
+    return ((nameOf(weapon):match('[^/]+$') or ''):find('^No') ~= nil)
 end
 
 local function usable(weapon)
-    local name = tostring(weapon.Name)
+    local name = nameOf(weapon)
     return not name:find('Z_Obsolete', 1, true) and not name:find('/BF1_', 1, true)
 end
 
@@ -33,7 +36,7 @@ local function pickOption(options, class, slot, randomize)
     if slot == 2 then
         local notAir = {}
         for _, weapon in ipairs(options) do
-            if not tostring(weapon.Name):find('AntiAir', 1, true) then
+            if not nameOf(weapon):find('AntiAir', 1, true) then
                 table.insert(notAir, weapon)
             end
         end
@@ -47,7 +50,7 @@ local function pickOption(options, class, slot, randomize)
             or class == 'Recon' and roll ~= 2 and 'SpawnBeacon' or nil
         local preferred = {}
         for _, weapon in ipairs(options) do
-            if prefer and tostring(weapon.Name):find(prefer, 1, true) then
+            if prefer and nameOf(weapon):find(prefer, 1, true) then
                 table.insert(preferred, weapon)
             end
         end
@@ -84,8 +87,8 @@ function Loadout.Build(kit, class, firestorm, snapshot)
                     -- Kit-provided empty choices are safe regardless of the category metadata
                     -- attached to their GUID. They do not grant a weapon to the bot.
                     empty = empty or weapon
-                elseif usable(weapon) and ServerRules.WeaponAllowed(snapshot, weapon) then
-                    local name = tostring(weapon.Name)
+                elseif usable(weapon) and ServerRules.WeaponAllowed(snapshot, weapon, slot) then
+                    local name = nameOf(weapon)
                     if not firestorm or slot == 7 then
                         table.insert(options, weapon)
                     end
@@ -105,7 +108,7 @@ function Loadout.Build(kit, class, firestorm, snapshot)
             local entry = UnlockWeaponAndSlot()
             entry.slot, entry.weapon = slot, pick
             customization.weapons:add(entry)
-            names[slot] = tostring(pick.Name)
+            names[slot] = nameOf(pick)
             table.insert(summary, slot .. ':' .. (names[slot]:match('[^/]+$') or '?'))
         end
     end

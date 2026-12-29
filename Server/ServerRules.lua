@@ -15,12 +15,77 @@ local CATEGORY_FIELDS = {
 }
 local KIT_FIELDS = { Assault = 'Kit1Enabled', Medic = 'Kit2Enabled', Support = 'Kit3Enabled', Recon = 'Kit4Enabled',
     Tanker = 'Kit5Enabled', Pilot = 'Kit6Enabled' }
+local PRIMARY_FIELDS = {
+    'EnableAssaultRifles', 'EnableSemiAutoRifle', 'EnableBoltActionCarbines', 'EnableSubMachineGun',
+    'EnableLightMachineGun', 'EnableMediumMachineGuns', 'EnableShotguns', 'EnableAntiMaterielRifles',
+    'EnableSingleActionRifle', 'EnablePistolCarbines', 'EnableSelfLoadingRifles', 'EnableWeaponsForAll',
+}
+local GADGET_FIELDS = {
+    'EnableGadgets', 'EnableExplosives', 'EnableAntiVehicleLaunchers', 'EnableAntiInfantryLaunchers',
+    'EnableAmmoSupplyGadgets', 'EnableHealingSupplyGadgets', 'EnableSelfHealGadgets', 'EnableHandGrenades',
+    'EnableBuildTools', 'EnableReinforcementGadget',
+}
 local dependencies, incompatible, current = nil, nil, nil
 local revision, warned = 0, false
 local lastAppliedLogRevision = 0
 
+local function property(object, ...)
+    if object == nil then
+        return nil
+    end
+    for _, name in ipairs({ ... }) do
+        local ok, value = pcall(function()
+            return object[name]
+        end)
+        if ok and value ~= nil then
+            return value
+        end
+    end
+    return nil
+end
+
 local function guid(value)
-    return tostring(value):lower():gsub('[{}%-]', '')
+    if value == nil then
+        return nil
+    end
+    local text = tostring(value):lower()
+    -- Reflected Guid values are not consistent across TONGA builds. Some stringify as
+    -- a plain UUID, while others include a type prefix. Keep the final 32 hex digits.
+    local hex = text:gsub('[^0-9a-f]', '')
+    if #hex >= 32 then
+        return hex:sub(-32)
+    end
+    return text:gsub('[{}%-]', '')
+end
+
+local function assetGuid(asset)
+    local value = property(asset, 'instanceGuid', 'InstanceGuid', 'guid', 'Guid', 'unlockGuid', 'UnlockGuid')
+    return guid(value)
+end
+
+local function assetName(asset)
+    return tostring(property(asset, 'Name', 'name') or '')
+end
+
+local function eachGuid(value, callback)
+    if value == nil then
+        return
+    end
+    local valueType = type(value)
+    if valueType == 'string' or valueType == 'number' then
+        callback(value)
+        return
+    end
+    local count = 0
+    local ok = pcall(function()
+        for _, id in ipairs(value) do
+            count += 1
+            callback(id)
+        end
+    end)
+    if not ok or count == 0 and valueType ~= 'table' then
+        callback(value)
+    end
 end
 
 local function booleanSetting(value)
@@ -135,33 +200,54 @@ local function readDatabase()
     if not container or not container:Is('CustomGamesWeaponSettingsAsset') then
         return false, 'weapon dependency asset is unavailable'
     end
-    local rules = CustomGamesWeaponSettingsAsset(container).WeaponSettings
+    local database = CustomGamesWeaponSettingsAsset(container)
+    local rules = property(database, 'WeaponSettings', 'weaponSettings')
     if not rules or #rules == 0 then
         return false, 'weapon dependency list is empty'
     end
     local byGuid, conflicts = {}, {}
     for _, raw in ipairs(rules) do
         local rule = CustomGamesWeaponSetting(raw)
-        local entry = { category = rule.Dependency, inverted = rule.InvertedDependency, additional = {} }
-        for _, rawExtra in ipairs(rule.AdditionalDependencies or {}) do
+        local entry = {
+            category = property(rule, 'Dependency', 'dependency'),
+            inverted = property(rule, 'InvertedDependency', 'invertedDependency'),
+            additional = {}
+        }
+        for _, rawExtra in ipairs(property(rule, 'AdditionalDependencies', 'additionalDependencies') or {}) do
             local extra = UnlockDependency(rawExtra)
             local any = {}
-            for _, category in ipairs(extra.DependsOnAnyOfThese or {}) do
+            for _, category in ipairs(property(extra, 'DependsOnAnyOfThese', 'dependsOnAnyOfThese') or {}) do
                 table.insert(any, category)
             end
-            local key = guid(extra.WeaponUnlockGuids)
-            entry.additional[key] = entry.additional[key] or {}
-            table.insert(entry.additional[key], any)
+            local extraGuids = property(extra, 'WeaponUnlockGuids', 'weaponUnlockGuids')
+            eachGuid(extraGuids, function(id)
+                local key = guid(id)
+                if key then
+                    entry.additional[key] = entry.additional[key] or {}
+                    table.insert(entry.additional[key], any)
+                end
+            end)
         end
-        for _, id in ipairs(rule.WeaponUnlockGuids or {}) do
+        eachGuid(property(rule, 'WeaponUnlockGuids', 'weaponUnlockGuids'), function(id)
             local key = guid(id)
-            byGuid[key] = byGuid[key] or entry
-        end
-        for _, id in ipairs(rule.IncompatibleWeaponUnlockGuids or {}) do
+            if key then
+                byGuid[key] = byGuid[key] or entry
+            end
+        end)
+        eachGuid(property(rule, 'IncompatibleWeaponUnlockGuids', 'incompatibleWeaponUnlockGuids'), function(id)
             local key = guid(id)
-            conflicts[key] = conflicts[key] or {}
-            table.insert(conflicts[key], rule.Dependency)
-        end
+            if key then
+                conflicts[key] = conflicts[key] or {}
+                table.insert(conflicts[key], entry.category)
+            end
+        end)
+    end
+    local count = 0
+    for _ in pairs(byGuid) do
+        count += 1
+    end
+    if count == 0 then
+        return false, 'weapon dependency list contains no GUIDs'
     end
     dependencies, incompatible = byGuid, conflicts
     return true
@@ -173,6 +259,38 @@ local function categoryEnabled(snapshot, category)
     end
     local field = CATEGORY_FIELDS[category]
     return field ~= nil and snapshot[field] == true
+end
+
+local function allEnabled(snapshot, fields)
+    for _, field in ipairs(fields) do
+        if snapshot[field] ~= true then
+            return false
+        end
+    end
+    return true
+end
+
+-- A GUID missing from the dependency asset must not become a bypass when the host has
+-- changed equipment rules. Known GUIDs still use the native dependency semantics above.
+-- For an unknown slot, only the fully unrestricted default is safe. Empty placeholders
+-- are selected separately by Loadout and do not enter this fallback.
+local function unknownWeaponAllowed(snapshot, slot)
+    if slot == nil then
+        return true
+    end
+    if slot == 7 then
+        return snapshot.EnableMeleeWeapons == true
+    end
+    if slot == 1 then
+        return snapshot.EnableHandguns == true
+    end
+    if slot == 0 then
+        return allEnabled(snapshot, PRIMARY_FIELDS)
+    end
+    if slot == 2 or slot == 3 or slot == 4 or slot == 5 or slot == 6 then
+        return allEnabled(snapshot, GADGET_FIELDS)
+    end
+    return false
 end
 
 function ServerRules.Reset()
@@ -277,22 +395,25 @@ function ServerRules.KitAllowed(snapshot, class)
     return snapshot ~= nil and (field == nil or snapshot[field] == true)
 end
 
-function ServerRules.WeaponAllowed(snapshot, weapon)
+function ServerRules.WeaponAllowed(snapshot, weapon, slot)
     if not snapshot or not weapon or not dependencies then
         return false
     end
-    local id = weapon.instanceGuid
-    if not id then
+    local key = assetGuid(weapon)
+    if not key then
         return false
     end
-    local key = guid(id)
-    local cached = snapshot.allowed[key]
-    if cached ~= nil then
-        return cached
+    local rule = dependencies[key]
+    if rule then
+        local cached = snapshot.allowed[key]
+        if cached ~= nil then
+            return cached
+        end
+    elseif incompatible[key] == nil then
+        return unknownWeaponAllowed(snapshot, slot)
     end
     -- Native validator 0x1409E71C0 uses the first matching group, then checks every incompatible group.
     local allowed = true
-    local rule = dependencies[key]
     if rule and rule.category ~= 25 then
         allowed = categoryEnabled(snapshot, rule.category)
             and not (rule.inverted ~= 0 and categoryEnabled(snapshot, rule.inverted))
@@ -312,8 +433,14 @@ function ServerRules.WeaponAllowed(snapshot, weapon)
             end
         end
     end
-    snapshot.allowed[key] = allowed
+    if rule then
+        snapshot.allowed[key] = allowed
+    end
     return allowed
+end
+
+function ServerRules.AssetName(asset)
+    return assetName(asset)
 end
 
 return ServerRules

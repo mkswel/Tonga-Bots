@@ -367,10 +367,10 @@ local CLASSES = { "Assault", "Medic", "Support", "Recon" }
 local CLASS_TARGETS = { Assault = 0.35, Medic = 0.25, Support = 0.25, Recon = 0.15 }
 local ARMOUR_CLASS_TARGETS = { Assault = 0.50, Medic = 0.22, Support = 0.20, Recon = 0.08 }
 
--- The class of a player's kit by its name, or nil (tanker, pilot, no kit). selectedKit is a plain DataContainer: Name
--- reads only through the asset cast.
+-- The class of a player's kit by its name, or nil (tanker, pilot, no kit). selectedKit is a plain DataContainer.
 local function kitClassOf(kit)
-    local name = kit and kit:Is("VeniceSoldierCustomizationAsset") and tostring(VeniceSoldierCustomizationAsset(kit).Name) or ""
+    local name = kit and kit:Is("VeniceSoldierCustomizationAsset")
+        and ServerRules.AssetName(VeniceSoldierCustomizationAsset(kit)) or ""
     for _, class in ipairs(CLASSES) do
         if name:find(class, 1, true) then
             return class

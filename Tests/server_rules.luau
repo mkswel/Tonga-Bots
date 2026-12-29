@@ -39,6 +39,18 @@ local function weapon(name, category)
     end
     return result
 end
+local function reflectedWeapon(name, category)
+    serial += 1
+    local result = container('SoldierWeaponUnlockAsset', {
+        name = name, guid = string.format('Guid{%08x-%04x-%04x-%04x-%012x}', serial, serial, serial, serial, serial),
+    })
+    assets[name] = result
+    if category then
+        table.insert(groups, { dependency = category, invertedDependency = 0,
+            weaponUnlockGuids = { result.guid }, additionalDependencies = {}, incompatibleWeaponUnlockGuids = {} })
+    end
+    return result
+end
 local emptyNames = { [0] = 'NoPrimaryWeapon', [1] = 'NoSecondaryWeapon', [2] = 'NoGadget1',
     [5] = 'NoGadget2', [6] = 'NoGrenadeWeapon', [7] = 'NoMeleeWeapon' }
 local function defaults()
@@ -155,6 +167,31 @@ for category, field in ipairs(fields) do
     check(rules.WeaponAllowed(before, member), 'captured deployment snapshot stays immutable')
 end
 print('PASS SyncedBFSettings category mappings and immutable applied snapshots')
+
+do
+    local rules, loadout = boot()
+    local banned = reflectedWeapon('weapons/U_SjogrenShotgun', 2)
+    local melee = reflectedWeapon('weapons/U_Knife', 1)
+    local k = kit('kit/reflected', { [0] = { banned }, [7] = { melee } })
+    settings.EnableShotguns = false
+    local plan = loadout.Build(k, 'Assault', false, rules.Get())
+    check(equipped(plan, 0).Name:find('NoPrimaryWeapon'), 'lowercase reflected shotgun GUID is filtered')
+    check(equipped(plan, 7) == melee, 'lowercase reflected melee asset remains legal')
+end
+print('PASS lowercase reflected asset names and GUIDs')
+
+do
+    local rules, loadout = boot()
+    local unknown = weapon('weapons/U_UnknownPrimary', nil)
+    local k = kit('kit/unknown', { [0] = { unknown } })
+    for _, field in ipairs(fields) do
+        settings[field] = true
+    end
+    settings.EnableShotguns = false
+    local plan = loadout.Build(k, 'Assault', false, rules.Get())
+    check(equipped(plan, 0).Name:find('NoPrimaryWeapon'), 'unknown primary cannot bypass a changed weapon rule')
+end
+print('PASS fail-closed fallback for unknown equipment GUIDs')
 
 do
     local rules = boot()
