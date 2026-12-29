@@ -44,6 +44,30 @@ local function property(object, ...)
     return nil
 end
 
+local function describe(value)
+    if value == nil then
+        return 'nil'
+    end
+    local ok, text = pcall(tostring, value)
+    text = ok and tostring(text) or '<tostring failed>'
+    text = text:gsub('[\r\n]+', ' ')
+    if #text > 72 then
+        text = text:sub(1, 69) .. '...'
+    end
+    return type(value) .. ':' .. text
+end
+
+local function describeProperties(object, names)
+    local fields = {}
+    for _, name in ipairs(names) do
+        local ok, value = pcall(function()
+            return object and object[name]
+        end)
+        table.insert(fields, name .. '=' .. (ok and describe(value) or '<error>'))
+    end
+    return table.concat(fields, ',')
+end
+
 local function guid(value)
     if value == nil then
         return nil
@@ -280,11 +304,17 @@ local function readDatabase()
     local database = CustomGamesWeaponSettingsAsset(container)
     local rules = property(database, 'WeaponSettings', 'weaponSettings')
     if not rules then
-        return false, 'weapon dependency list is empty'
+        return false, 'weapon dependency list is empty (' .. describeProperties(database,
+            { 'WeaponSettings', 'weaponSettings' }) .. ')'
     end
     local byGuid, conflicts = {}, {}
+    local samples = {}
     local ruleCount = eachValue(rules, function(raw)
         local rule = CustomGamesWeaponSetting(raw)
+        if #samples < 2 then
+            table.insert(samples, describe(raw) .. ' => ' .. describeProperties(rule,
+                { 'WeaponUnlockGuids', 'weaponUnlockGuids', 'Dependency', 'dependency' }))
+        end
         local entry = {
             category = property(rule, 'Dependency', 'dependency'),
             inverted = property(rule, 'InvertedDependency', 'invertedDependency'),
@@ -320,14 +350,15 @@ local function readDatabase()
         end)
     end)
     if ruleCount == 0 then
-        return false, 'weapon dependency list is empty'
+        return false, 'weapon dependency list is empty (' .. describe(rules) .. ')'
     end
     local count = 0
     for _ in pairs(byGuid) do
         count += 1
     end
     if count == 0 then
-        return false, 'weapon dependency list contains no GUIDs'
+        return false, 'weapon dependency list contains no GUIDs (' .. describe(rules)
+            .. '; entries=' .. tostring(ruleCount) .. '; samples=' .. table.concat(samples, ' | ') .. ')'
     end
     dependencies, incompatible = byGuid, conflicts
     local conflictCount = 0
