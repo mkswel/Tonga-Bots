@@ -1,6 +1,5 @@
 -- Natural infantry melee and takedown animation protection.
--- Triggers EIAMeleeAttack only at arm's length when a normal gunfight yields naturally to melee (empty mag, mid-reload,
--- bolt cycling, point-blank rear takedown, or nose-to-nose wounded finisher) - never chasing with a knife while loaded.
+-- Melee-only kits strike at arm's length. Gunners use melee for emergencies, takedowns and finishers.
 -- Holds movement, stance, weapon switches, separation, and view briefly during the native swing/takedown animation, and
 -- locks a bot victim only on confirmed lethal melee / takedown hits (never on non-lethal slaps or hazard damage).
 
@@ -10,11 +9,11 @@ local Stats = require('../Stats')
 
 local Melee = {}
 
-local MELEE_RANGE = 2.2 -- m horizontal reach for emergency melee (empty mag, reloading, bolt cycling)
+Melee.RANGE = 2.2 -- m horizontal reach for both approach and attack
 local MELEE_BACKSTAB_RANGE = 1.9 -- m horizontal reach for point-blank rear takedown
 local MELEE_FINISHER_RANGE = 1.8 -- m horizontal reach for finishing a critically wounded enemy
 local MELEE_FINISHER_HP = 35.0 -- max target health for a point-blank finisher
-local MELEE_MAX_DY = 1.4 -- m max vertical offset so bots do not swing across floors
+Melee.MAX_DY = 1.4 -- m max vertical offset so bots do not swing across floors
 local MELEE_MAX_YAW_ERROR = 0.75 -- rad (~43 deg) max facing error to trigger melee
 local MELEE_BACKSTAB_DOT = 0.50 -- min dot(targetFwd, dirBotToTarget) (~60 deg rear cone) for backstab
 local MELEE_SWING_LOCK_S = 1.0 -- s attacker lock for a standard swing (extended on confirmed takedown)
@@ -256,7 +255,7 @@ local function targetHealth(target)
 end
 
 local function pickReason(combat, target, aim, live, horiz)
-    if horiz > MELEE_RANGE then
+    if horiz > Melee.RANGE then
         return nil
     end
     -- Only trigger melee when holding primary (0) or sidearm (1); never interrupt active gadgets or toolbox.
@@ -293,14 +292,21 @@ local function verticalOffset(soldier, target, aim)
     return math.abs(aim.dy or 0)
 end
 
--- Evaluates whether a natural point-blank melee strike should trigger this tick.
+-- Once the swing lock ends, a melee-only bot can follow its order during the remaining cooldown.
+function Melee.IsRecovering(bot, target)
+    local m = bot.melee
+    return m and (Clock.now < m.cooldownUntil
+        or (target and m.lastTargetId == target.id and Clock.now - m.lastAttemptAt < MELEE_SAME_TARGET_COOLDOWN_S))
+end
+
+-- Evaluates whether a point-blank melee strike should trigger this tick.
 -- Returns true if EIAMeleeAttack was pressed and the attacker lock was started.
 function Melee.TryAttack(bot, combat, action, soldier, target, aim, live)
     if bot.rulesMelee == false then
         return false
     end
     local horiz = aim and (aim.horizontal or aim.distance)
-    if not horiz or horiz > MELEE_RANGE then
+    if not horiz or horiz > Melee.RANGE then
         return false
     end
     if combat and (combat.reactionTimer or 0) > 0 then
@@ -311,7 +317,7 @@ function Melee.TryAttack(bot, combat, action, soldier, target, aim, live)
         m = Melee.NewState()
         bot.melee = m
     end
-    if Clock.now < m.lockUntil or Clock.now < m.cooldownUntil then
+    if Clock.now < m.lockUntil or Melee.IsRecovering(bot, target) then
         return false
     end
     if not target or target.inVehicle or target.onGunPost then
@@ -327,13 +333,11 @@ function Melee.TryAttack(bot, combat, action, soldier, target, aim, live)
     if water and (water.swimming or (water.swimTime or 0) >= SWIM_CUTOFF_S) then
         return false
     end
-    if verticalOffset(soldier, target, aim) > MELEE_MAX_DY or math.abs(aim.yawError or 0) > MELEE_MAX_YAW_ERROR then
+    if verticalOffset(soldier, target, aim) > Melee.MAX_DY or math.abs(aim.yawError or 0) > MELEE_MAX_YAW_ERROR then
         return false
     end
-    if m.lastTargetId == target.id and (Clock.now - m.lastAttemptAt) < MELEE_SAME_TARGET_COOLDOWN_S then
-        return false
-    end
-    local reason = pickReason(combat, target, aim, live, horiz)
+    -- A dedicated melee kit has no firearm to interrupt, even when the engine exposes no live ammo object.
+    local reason = bot.meleeOnly and "meleeOnly" or pickReason(combat, target, aim, live, horiz)
     if not reason then
         return false
     end
@@ -373,7 +377,7 @@ function Melee.TryFirestormAttack(bot, combat, action, soldier, target, aim, liv
         return false
     end
     local horiz = aim and (aim.horizontal or aim.distance)
-    if not horiz or horiz > MELEE_RANGE then
+    if not horiz or horiz > Melee.RANGE then
         return false
     end
     if combat and (combat.reactionTimer or 0) > 0 then
@@ -400,7 +404,7 @@ function Melee.TryFirestormAttack(bot, combat, action, soldier, target, aim, liv
     if water and (water.swimming or (water.swimTime or 0) >= SWIM_CUTOFF_S) then
         return false
     end
-    if verticalOffset(soldier, target, aim) > MELEE_MAX_DY or math.abs(aim.yawError or 0) > MELEE_MAX_YAW_ERROR then
+    if verticalOffset(soldier, target, aim) > Melee.MAX_DY or math.abs(aim.yawError or 0) > MELEE_MAX_YAW_ERROR then
         return false
     end
     if m.lastTargetId == target.id and (Clock.now - m.lastAttemptAt) < MELEE_SAME_TARGET_COOLDOWN_S then

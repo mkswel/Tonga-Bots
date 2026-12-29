@@ -6,22 +6,40 @@ local Log = require('Log')
 local Loadout = {}
 local EMPTY_NAMES = { [0] = 'NoPrimaryWeapon', [1] = 'NoSecondaryWeapon', [2] = 'NoGadget1',
     [5] = 'NoGadget2', [6] = 'NoGrenadeWeapon', [7] = 'NoMeleeWeapon' }
+local function nameOf(weapon)
+    return ServerRules.AssetName(weapon)
+end
 local function isEmptyChoice(weapon)
-    return ((tostring(weapon.Name):match('[^/]+$') or ''):find('^No') ~= nil)
+    return ((nameOf(weapon):match('[^/]+$') or ''):find('^No') ~= nil)
 end
 
 local function usable(weapon)
-    local name = tostring(weapon.Name)
+    local name = nameOf(weapon)
     return not name:find('Z_Obsolete', 1, true) and not name:find('/BF1_', 1, true)
 end
 
 local function emptyWeapon(slot, snapshot)
     local name = 'Gameplay/Weapons/Common/' .. (EMPTY_NAMES[slot] or 'NoGadget1')
     local raw = ResourceManager:SearchForDataContainer(name)
-    if raw and raw:Is('SoldierWeaponUnlockAsset') then
+    local isUnlock = false
+    if raw then
+        pcall(function()
+            isUnlock = raw:Is('SoldierWeaponUnlockAsset')
+        end)
+    end
+    if raw and isUnlock then
         -- These canonical assets contain no usable weapon. Their GUID may still be listed in a
         -- category the server disabled, which must not make a banned slot impossible to clear.
         return SoldierWeaponUnlockAsset(raw)
+    end
+    -- Some runtime builds expose the same common asset through a generic
+    -- DataContainer wrapper whose Is() type name is not available to plugins.
+    -- The path is fixed to an inert No... asset, so a successful cast is safe.
+    if raw then
+        local ok, cast = pcall(SoldierWeaponUnlockAsset, raw)
+        if ok and cast then
+            return cast
+        end
     end
     return nil
 end
@@ -33,7 +51,7 @@ local function pickOption(options, class, slot, randomize)
     if slot == 2 then
         local notAir = {}
         for _, weapon in ipairs(options) do
-            if not tostring(weapon.Name):find('AntiAir', 1, true) then
+            if not nameOf(weapon):find('AntiAir', 1, true) then
                 table.insert(notAir, weapon)
             end
         end
@@ -47,7 +65,7 @@ local function pickOption(options, class, slot, randomize)
             or class == 'Recon' and roll ~= 2 and 'SpawnBeacon' or nil
         local preferred = {}
         for _, weapon in ipairs(options) do
-            if prefer and tostring(weapon.Name):find(prefer, 1, true) then
+            if prefer and nameOf(weapon):find(prefer, 1, true) then
                 table.insert(preferred, weapon)
             end
         end
@@ -68,6 +86,7 @@ function Loadout.Build(kit, class, firestorm, snapshot)
         randomized[slot] = true
     end
     local names, summary = {}, {}
+    local hasFirearm, hasMelee = false, false
     local parts = kit.WeaponTable and kit.WeaponTable.UnlockParts
     if not parts or #parts == 0 then
         return nil
@@ -84,8 +103,7 @@ function Loadout.Build(kit, class, firestorm, snapshot)
                     -- Kit-provided empty choices are safe regardless of the category metadata
                     -- attached to their GUID. They do not grant a weapon to the bot.
                     empty = empty or weapon
-                elseif usable(weapon) and ServerRules.WeaponAllowed(snapshot, weapon) then
-                    local name = tostring(weapon.Name)
+                elseif usable(weapon) and ServerRules.WeaponAllowed(snapshot, weapon, slot) then
                     if not firestorm or slot == 7 then
                         table.insert(options, weapon)
                     end
@@ -96,6 +114,13 @@ function Loadout.Build(kit, class, firestorm, snapshot)
             local pick = nil
             if #options > 0 then
                 pick = pickOption(options, class, slot, randomized[slot] == true)
+                -- Count real choices before inserting the inert No... assets. Ammo readings
+                -- can disappear during a weapon switch and must never decide the role.
+                if slot == 0 or slot == 1 then
+                    hasFirearm = true
+                elseif slot == 7 then
+                    hasMelee = true
+                end
             end
             pick = pick or empty or emptyWeapon(slot, snapshot)
             if not pick then
@@ -105,21 +130,22 @@ function Loadout.Build(kit, class, firestorm, snapshot)
             local entry = UnlockWeaponAndSlot()
             entry.slot, entry.weapon = slot, pick
             customization.weapons:add(entry)
-            names[slot] = tostring(pick.Name)
+            names[slot] = nameOf(pick)
             table.insert(summary, slot .. ':' .. (names[slot]:match('[^/]+$') or '?'))
         end
     end
     -- ApplyCustomization in V9 ignores removeAllExistingWeapons and activeSlot. The explicit No... entries matter.
-    customization.activeSlot = firestorm and WeaponSlot.WeaponSlot_7 or WeaponSlot.WeaponSlot_0
+    local meleeOnly = hasMelee and not hasFirearm and not firestorm
+    customization.activeSlot = (firestorm or meleeOnly) and WeaponSlot.WeaponSlot_7 or WeaponSlot.WeaponSlot_0
     return { customization = customization, names = names, summary = table.concat(summary, ' '),
+        hasMelee = hasMelee, meleeOnly = meleeOnly,
         snapshot = snapshot, kit = kit, class = class, firestorm = firestorm }
 end
 
 function Loadout.Apply(bot, soldier, plan)
     soldier:ApplyCustomization(plan.customization)
     bot.loadoutNames = plan.names
-    local melee = plan.names[7]
-    bot.rulesMelee = melee ~= nil and not (melee:match('[^/]+$') or ''):find('^No')
+    bot.rulesMelee, bot.meleeOnly = plan.hasMelee, plan.meleeOnly
 end
 
 return Loadout

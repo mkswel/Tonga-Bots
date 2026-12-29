@@ -103,9 +103,16 @@ Bots choose their infantry class, weapons and fixed equipment from the server's 
 Disabled weapon categories also apply to tanker and pilot inventories. A restricted slot with no legal choice is
 explicitly emptied, including melee weapons. Firestorm keeps its melee-only deployment rules.
 
+In other modes, bots with a melee weapon and no primary or sidearm close in on nearby infantry and strike
+at arm's length. They resume their orders when they lose sight of the enemy or cannot reach them.
+
 In Tonga-Pilot, save the server rules and select **Start next round** to apply them. Bots read the game's active
 rules when deploying. Saving a draft leaves the current round and living bots' equipment unchanged.
-If the runtime cannot provide the equipment rules or a safe empty slot, bots wait to deploy and report the reason.
+After a melee-only round, you can re-enable individual primary categories and leave sidearms disabled.
+Bots whose class has an eligible primary equip one on deployment. Other classes can still be melee-only.
+If the runtime cannot provide the settings, dependency asset or a safe empty slot, bots wait to deploy and report the
+reason. If the runtime hides part of the weapon list, the plugin can still identify the game's standard primaries.
+Unidentified primaries stay unavailable under partial restrictions.
 
 ## Known issues
 

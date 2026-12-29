@@ -51,6 +51,7 @@ local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.Dont
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 local FLAG_ATTACK_PUSH_MIN_ENEMY = 22.0 -- m minimum enemy range to keep pushing an unsecured flag while fighting
 local FLAG_ATTACK_PUSH_STOP_DIST = 12.0 -- m distance from flag goal where combat push stops
+local MELEE_PURSUIT_RANGE = 20.0 -- m: stay on the objective for enemies beyond a short sprint
 local FLAG_PRONE_SUPPRESSION_MIN = 0.60 -- minimum suppression before a flag attacker drops prone
 local RUSH_ATTACK_PUSH_HYSTERESIS = 2.0 -- m exit margin below Rush.ATTACKER_PUSH_MIN_RANGE for the same target
 -- Objective momentum: an attacker with a flag to take or an MCOM to arm.
@@ -383,6 +384,31 @@ end
 local function clearZoom(combat)
     combat.zoomActive = false
     combat.zoomHeld = 0.0
+end
+
+-- A kit with both gun slots empty cannot finish a stationary firefight. Leave the view
+-- to the navigator until a swing is possible, then use the usual aim and animation locks.
+local function fightMeleeOnly(bot, combat, soldier, me, target, deltaTime)
+    local p = target.position
+    local distanceSq = (p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2
+    if target.inVehicle or target.onGunPost or distanceSq > MELEE_PURSUIT_RANGE ^ 2
+        or Melee.IsRecovering(bot, target)
+        or (bot.bounds and bot.bounds.outside) or bot.steer.water.swimming
+        or Game:IsOutsideCombatArea(p, me.team) or BadGoals.TargetUnreachable(bot, p) then
+        return "order"
+    end
+    if distanceSq > Melee.RANGE ^ 2 then
+        return "navigate", p, true
+    end
+    if math.abs(p.y - me.feet.y) > Melee.MAX_DY then
+        return "order"
+    end
+    local aim = Aiming.Aim(bot, combat, me, target, deltaTime)
+    if not aim then
+        return "order"
+    end
+    Melee.TryAttack(bot, combat, bot.action, soldier, target, aim, nil)
+    return "hold"
 end
 
 -- A visible enemy: close in on a path past the gun's effective range, else aim, fire and hold position.
@@ -721,6 +747,9 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
             clearZoom(combat)
             return "owned", "objective commit"
         end
+        if bot.meleeOnly then
+            return fightMeleeOnly(bot, combat, soldier, me, target, deltaTime)
+        end
         return fight(bot, combat, soldier, me, target, deltaTime, alive)
     end
 
@@ -764,6 +793,10 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     if Grenades.Consider(bot, soldier, combat, me, alive, deltaTime) then
         Grenades.Update(bot, soldier, me, deltaTime)
         return "hold"
+    end
+    -- With no gun, watching a lost target for a suppressing burst just delays the order.
+    if bot.meleeOnly then
+        return "order"
     end
     -- In cover and ducked out of sight: stay behind it and peek again, rather than edge out like the watch below.
     -- Unreached cover: keep walking to it while its timer runs - a cover spot blocks the enemy's view, so the enemy is
@@ -823,6 +856,9 @@ end
 function Combat.AfterMovement(bot, soldier, deltaTime)
     if bot.combat and bot.move then
         bot.combat.movedLastTick = math.abs(bot.move.forward) > 0.1 or math.abs(bot.move.strafe) > 0.1
+    end
+    if bot.meleeOnly then
+        return
     end
     -- Busy: a grenade or gadget out, a revive, or interact held (a weapon switch cancels an MCOM arm / defuse hold).
     local busy = bot.grenades.timer > 0 or AntiTank.Busy(bot) or (bot.supplies ~= nil and bot.supplies.action ~= nil)
