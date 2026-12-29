@@ -48,6 +48,10 @@ local function guid(value)
     if value == nil then
         return nil
     end
+    local nested = property(value, 'value', 'Value', 'guid', 'Guid', 'instanceGuid', 'InstanceGuid')
+    if nested ~= nil and nested ~= value and type(nested) ~= 'function' then
+        value = nested
+    end
     local text = tostring(value):lower()
     -- Reflected Guid values are not consistent across TONGA builds. Some stringify as
     -- a plain UUID, while others include a type prefix. Keep the final 32 hex digits.
@@ -67,25 +71,98 @@ local function assetName(asset)
     return tostring(property(asset, 'Name', 'name') or '')
 end
 
-local function eachGuid(value, callback)
+local function collectionLength(value)
+    local ok, length = pcall(function()
+        return #value
+    end)
+    if ok and type(length) == 'number' and length > 0 then
+        return length
+    end
+    for _, name in ipairs({ 'count', 'Count', 'length', 'Length', 'size', 'Size', 'numElements', 'NumElements' }) do
+        local memberOk, member = pcall(function()
+            local candidate = value[name]
+            if type(candidate) == 'function' then
+                return candidate(value)
+            end
+            return candidate
+        end)
+        if memberOk and type(member) == 'number' and member > 0 then
+            return member
+        end
+    end
+    return nil
+end
+
+-- Reflected Frostbite arrays have appeared as normal Lua arrays, zero-based
+-- userdata arrays and keyed maps across TONGA runtime builds. Materialize the
+-- values before processing them so a shape change cannot make every dependency
+-- silently disappear.
+local function eachValue(value, callback)
     if value == nil then
-        return
+        return 0
     end
     local valueType = type(value)
     if valueType == 'string' or valueType == 'number' then
         callback(value)
-        return
+        return 1
     end
-    local count = 0
-    local ok = pcall(function()
-        for _, id in ipairs(value) do
-            count += 1
-            callback(id)
+    local values = {}
+    pcall(function()
+        for _, item in ipairs(value) do
+            table.insert(values, item)
         end
     end)
-    if not ok or count == 0 and valueType ~= 'table' then
-        callback(value)
+    -- A zero-based reflected array can still expose indices 1..N through
+    -- ipairs, which would otherwise omit its first element at index 0.
+    if #values > 0 then
+        local zeroOk, zero = pcall(function()
+            return value[0]
+        end)
+        if zeroOk and zero ~= nil then
+            table.insert(values, 1, zero)
+        end
     end
+    if #values == 0 then
+        local length = collectionLength(value)
+        if length then
+            pcall(function()
+                for index = 0, length - 1 do
+                    local item = value[index]
+                    if item ~= nil then
+                        table.insert(values, item)
+                    end
+                end
+            end)
+            if #values == 0 then
+                pcall(function()
+                    for index = 1, length do
+                        local item = value[index]
+                        if item ~= nil then
+                            table.insert(values, item)
+                        end
+                    end
+                end)
+            end
+        end
+    end
+    if #values == 0 then
+        pcall(function()
+            for _, item in pairs(value) do
+                table.insert(values, item)
+            end
+        end)
+    end
+    if #values == 0 and valueType ~= 'table' then
+        table.insert(values, value)
+    end
+    for _, item in ipairs(values) do
+        callback(item)
+    end
+    return #values
+end
+
+local function eachGuid(value, callback)
+    eachValue(value, callback)
 end
 
 local function booleanSetting(value)
@@ -202,23 +279,23 @@ local function readDatabase()
     end
     local database = CustomGamesWeaponSettingsAsset(container)
     local rules = property(database, 'WeaponSettings', 'weaponSettings')
-    if not rules or #rules == 0 then
+    if not rules then
         return false, 'weapon dependency list is empty'
     end
     local byGuid, conflicts = {}, {}
-    for _, raw in ipairs(rules) do
+    local ruleCount = eachValue(rules, function(raw)
         local rule = CustomGamesWeaponSetting(raw)
         local entry = {
             category = property(rule, 'Dependency', 'dependency'),
             inverted = property(rule, 'InvertedDependency', 'invertedDependency'),
             additional = {}
         }
-        for _, rawExtra in ipairs(property(rule, 'AdditionalDependencies', 'additionalDependencies') or {}) do
+        eachValue(property(rule, 'AdditionalDependencies', 'additionalDependencies'), function(rawExtra)
             local extra = UnlockDependency(rawExtra)
             local any = {}
-            for _, category in ipairs(property(extra, 'DependsOnAnyOfThese', 'dependsOnAnyOfThese') or {}) do
+            eachValue(property(extra, 'DependsOnAnyOfThese', 'dependsOnAnyOfThese'), function(category)
                 table.insert(any, category)
-            end
+            end)
             local extraGuids = property(extra, 'WeaponUnlockGuids', 'weaponUnlockGuids')
             eachGuid(extraGuids, function(id)
                 local key = guid(id)
@@ -227,7 +304,7 @@ local function readDatabase()
                     table.insert(entry.additional[key], any)
                 end
             end)
-        end
+        end)
         eachGuid(property(rule, 'WeaponUnlockGuids', 'weaponUnlockGuids'), function(id)
             local key = guid(id)
             if key then
@@ -241,6 +318,9 @@ local function readDatabase()
                 table.insert(conflicts[key], entry.category)
             end
         end)
+    end)
+    if ruleCount == 0 then
+        return false, 'weapon dependency list is empty'
     end
     local count = 0
     for _ in pairs(byGuid) do
@@ -250,6 +330,11 @@ local function readDatabase()
         return false, 'weapon dependency list contains no GUIDs'
     end
     dependencies, incompatible = byGuid, conflicts
+    local conflictCount = 0
+    for _ in pairs(conflicts) do
+        conflictCount += 1
+    end
+    Log.Notice(string.format('Loaded server weapon dependency index (%d GUIDs, %d incompatible)', count, conflictCount))
     return true
 end
 

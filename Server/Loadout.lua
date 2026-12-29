@@ -21,10 +21,25 @@ end
 local function emptyWeapon(slot, snapshot)
     local name = 'Gameplay/Weapons/Common/' .. (EMPTY_NAMES[slot] or 'NoGadget1')
     local raw = ResourceManager:SearchForDataContainer(name)
-    if raw and raw:Is('SoldierWeaponUnlockAsset') then
+    local isUnlock = false
+    if raw then
+        pcall(function()
+            isUnlock = raw:Is('SoldierWeaponUnlockAsset')
+        end)
+    end
+    if raw and isUnlock then
         -- These canonical assets contain no usable weapon. Their GUID may still be listed in a
         -- category the server disabled, which must not make a banned slot impossible to clear.
         return SoldierWeaponUnlockAsset(raw)
+    end
+    -- Some runtime builds expose the same common asset through a generic
+    -- DataContainer wrapper whose Is() type name is not available to plugins.
+    -- The path is fixed to an inert No... asset, so a successful cast is safe.
+    if raw then
+        local ok, cast = pcall(SoldierWeaponUnlockAsset, raw)
+        if ok and cast then
+            return cast
+        end
     end
     return nil
 end

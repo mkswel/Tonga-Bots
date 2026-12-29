@@ -182,6 +182,20 @@ print('PASS lowercase reflected asset names and GUIDs')
 
 do
     local rules, loadout = boot()
+    local banned = reflectedWeapon('weapons/U_ZeroBasedShotgun', 2)
+    local group = groups[1]
+    group.weaponUnlockGuids = { [0] = { Value = banned.guid } }
+    groups = { [0] = group }
+    settings.EnableShotguns = false
+    local k = kit('kit/zero-based', { [0] = { banned } })
+    local plan = loadout.Build(k, 'Assault', false, rules.Get())
+    check(plan ~= nil and equipped(plan, 0).Name:find('NoPrimaryWeapon'),
+        'zero-based reflected dependency arrays and boxed GUIDs are read')
+end
+print('PASS reflected dependency array compatibility')
+
+do
+    local rules, loadout = boot()
     local unknown = weapon('weapons/U_UnknownPrimary', nil)
     local k = kit('kit/unknown', { [0] = { unknown } })
     for _, field in ipairs(fields) do
