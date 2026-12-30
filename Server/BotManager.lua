@@ -38,9 +38,22 @@ end
 local BotManager = {}
 
 local FIRESTORM_PLAYER_LIMIT = 60
+-- Firestorm evaluates these mode-specific minimum rosters while the hangar is
+-- preparing. The slots must exist before Level:Loaded for the native counter
+-- to see them. The full 60-player fill remains paced after the level loads.
+local FIRESTORM_PRE_ROUND_TARGETS = {
+    DakarSolo0 = 2,
+    DakarDuo0 = 4,
+    DakarSquad0 = 8,
+}
+
 local function isFirestormMode()
     local mode = tostring(Game:GetGameMode())
     return mode == 'DakarSquad0' or mode == 'DakarDuo0' or mode == 'DakarSolo0'
+end
+
+local function firestormPreRoundTarget()
+    return FIRESTORM_PRE_ROUND_TARGETS[tostring(Game:GetGameMode())] or 0
 end
 
 -- The launcher publishes the room-owned switch before loading a map. Bot
@@ -493,6 +506,7 @@ local autoBotTimer = nil
 local autoBotsAdded = false -- (room for humans starts once initial fill finishes)
 local autoBotsWaitLogged = false
 local firestormRosterLogged = false
+local registerFirestormPreRoundSlots
 -- Per human (by id): when its player was made, and whether it has loaded in (its client said so, or it had a soldier).
 -- player.isInGame is no use: it turns true while the client is still loading.
 local humanCreated = {}
@@ -603,12 +617,11 @@ function BotManager.OnPlayerCreated(player)
             firestormPreRoundEnabled = readFirestormPreRoundPolicy()
         end
         -- Firestorm decides whether to leave the hangar from the native roster
-        -- that exists before Level:Loaded. Register the virtual player slots as
-        -- soon as the first human joins, while soldiers still wait for the map.
-        if isFirestormMode() and firestormPreRoundEnabled and not autoBotsAdded and autoBotTimer == nil then
+        -- that exists before Level:Loaded. Create only the mode's minimum
+        -- roster here. Full population remains paced after Level:Loaded.
+        if isFirestormMode() and firestormPreRoundEnabled and not autoBotsAdded then
             autoBotCount = math.min(FIRESTORM_PLAYER_LIMIT, Config.MaxBots)
-            autoBotTimer = 0.0
-            Log.Notice("Firestorm pre-round roster registration armed")
+            registerFirestormPreRoundSlots()
         end
     end
 end
@@ -703,6 +716,25 @@ local function createPaced(team)
     end
     nextCreate = Clock.now + CREATE_EVERY
     return (BotManager.Add(1, team))
+end
+
+registerFirestormPreRoundSlots = function()
+    if not isFirestormMode() or not firestormPreRoundEnabled or autoBotsAdded then
+        return 0
+    end
+    local target = firestormPreRoundTarget()
+    local connected = #PlayerManager:GetPlayers()
+    local needed = math.max(target - connected, 0)
+    if needed == 0 then
+        return 0
+    end
+    local made = BotManager.Add(needed, nil)
+    if made > 0 then
+        Log.Notice(string.format(
+            "Firestorm pre-round roster: registered %d Bot slot(s), %d/%d players before level load",
+            made, #PlayerManager:GetPlayers(), target))
+    end
+    return made
 end
 
 function BotManager.QueueAdd(count, team)
