@@ -79,14 +79,14 @@ for i = 0, 2700 do
     progress = i/3000
     v.transform.trans = vector.create(-1000+2000*progress,500,0)
     if i == 240 then leader.inVehicle = false end
-    if time < 30 then assert(not next(jumps)) end
+    if time < 20 then assert(not next(jumps)) end
     round.Update(time, bots, fleet, 0)
     for _, bot in ipairs(bots) do
         local soldier = bot.player.soldier
         round.Observe(bot, soldier, soldier, time, { SelectKit=yes })
     end
 end
-assert(jumps[1] >= 30 and jumps[1]<31 and jumps[2] > jumps[1] and jumps[2] - jumps[1] <= 0.4)
+assert(jumps[1] >= 20 and jumps[1]<=50 and jumps[2] > jumps[1] and jumps[2] - jumps[1] <= 0.4)
 assert(a.dakar.state == "FreeFall" and b.dakar.state == "FreeFall")
 assert(c.dakar.state == "OnPlane" and c.dakar.tries <= 8)
 for i=1,30 do
@@ -101,15 +101,17 @@ local function fall(t,y)
 end
 local leftAt = a.dakar.left
 fall(leftAt+1,500)
-fall(leftAt+14.95,70)
+local delay = a.dakar.chuteDelay
+assert(delay >= 8 and delay <= 18 and delay ~= b.dakar.chuteDelay)
+fall(leftAt+delay-0.3,70)
 assert(not a.move.parachute and not a.dakar.pressed)
-fall(leftAt+15.2,60)
+fall(leftAt+delay+0.01,60)
 assert(a.move.parachute and a.move.forward > 0)
-fall(leftAt+15.5,59)
+fall(leftAt+delay+0.31,59)
 assert(not a.move.parachute)
 assert(a.dakar.state=="Parachuting")
 world.RaycastHits=yes
-for i=1,4 do fall(leftAt+16+i*0.3,0) end
+for i=1,4 do fall(leftAt+delay+1+i*0.3,0) end
 assert(a.dakar.state=="Alive")
 round.Observe(a,nil,{isInteractiveManDown=true},49,{})
 round.Observe(a,nil,{},50,{},true)
@@ -130,10 +132,23 @@ for i=1,59 do
     table.insert(bots,actor)
 end
 start(bots)
+local intervals = {}
+for i=1,59,4 do
+    local plan = bots[i].dakar.plan
+    assert(plan.due >= plan.earliest and plan.due < plan.earliest+28.8*plan.order/59)
+    table.insert(intervals,plan)
+end
+table.sort(intervals,function(a,b) return a.slot<b.slot end)
+local quota = 0
+for _,plan in ipairs(intervals) do
+    assert(math.abs(plan.earliest-20-28.8*quota/59)<0.0001)
+    quota += plan.order
+end
+assert(quota==59)
 local drops, seen, previous = 0, {}, -1
 local spawner = {DropFromFlight=function(bot, path)
     assert(not seen[bot] and path.y == 500 and path.t > 0 and path.t < 1)
-    assert(time >= 30 and time <= 120 and time - previous >= 0.079)
+    assert(time >= 20 and time <= 50 and time - previous >= 0.079)
     drops += 1
     previous, seen[bot], bot.player.soldier = time, true, {}
     return true
@@ -146,7 +161,7 @@ for i=0,3600 do
     for _, bot in ipairs(bots) do
         round.Observe(bot,bot.player.soldier,bot.player.soldier,time,spawner)
     end
-    if time < 30 then assert(drops==0, "no drop before deployment + 30 s") end
+    if time < 20 then assert(drops==0, "no drop before deployment + 20 s") end
     round.Report(time,bots,0.001)
 end
 assert(drops == 59 and scans <= 481 and #logs <= 6*15+6, tostring(drops) .. " drops, " .. #logs .. " records")
@@ -222,7 +237,7 @@ do
             function p:ExitVehicle()
                 local at = self.vehicle.transform.trans
                 assert(not left[i] and time-last >= 0.099, "burst or duplicate")
-                assert(time >= 30 and time <= 120)
+                assert(time >= 20 and time <= 50)
                 assert(at.x >= 120 and at.x < 1540, "bad coast " .. at.x)
                 assert(not sea(actor.dakar.landing) and actor.dakar.landing.x >= 60)
                 left[i], self.inVehicle, last, count = time, false, time, count+1
@@ -299,7 +314,7 @@ do
     start(bots)
     for _, actor in ipairs(bots) do
         actor.dakar.state, actor.dakar.left, actor.dakar.checkAt = "FreeFall", 0, 0
-        actor.dakar.inAir = true
+        actor.dakar.inAir, actor.dakar.chuteDelay = true, 15
     end
     local rays = 0
     world.RaycastHits = function() rays += 1 return true end
@@ -331,7 +346,7 @@ do
         ServerDakarInteractionEntity={
             {transform=tf(15,390), data={Is=yes,InteractionStringId="SUPPLY_DROP"}}},
         ServerLootGroupEntity={{transform=tf(80,0)}},
-        ServerLootItemEntity=loot,
+        ServerLootItemEntity=loot,ServerArmorVestLootItemEntity={},
     }
     local visits = 0
     env.EntityManager = {GetIterator=function(_,kind)
@@ -382,6 +397,40 @@ do
     end
     assert(visits<=12*63 and index.Count(10)<=192)
     print("PASS scan and memory limits at full pressure",visits,index.Count(10))
+    -- Dozens of precise loot positions share the same strategic square.
+    -- Unique reservations must survive contention without a per-bot scan.
+    index.Reset()
+    table.clear(loot)
+    for i=1,100 do
+        loot[i]={transform=tf(2+i%10,2+math.floor(i/10)),data={Is=no,LootType=0}}
+    end
+    for tick=0,40 do index.Update(tick*0.1,0) end
+    local taken = {}
+    for i=1,59 do
+        local state = {}
+        local selected = assert(index.Nearby(state,pos,4,function() return 0 end,yes))
+        assert(selected.kind=="weapon" and not taken[selected.id])
+        taken[selected.id] = selected
+    end
+    table.clear(loot)
+    for tick=41,110 do index.Update(tick*0.1,0) end
+    for _,item in pairs(taken) do assert(not index.Available(item,11)) end
+    local clients,served = {},{}
+    for i=1,59 do clients[i]={} end
+    local servedCount=0
+    for tick=1,180 do
+        local n = 0
+        for _,s in ipairs(clients) do
+            if not served[s] and round.LocalSlot(s,tick/30) then
+                n+=1
+                served[s] = true
+                servedCount+=1
+            end
+        end
+        assert(n<=1)
+    end
+    assert(servedCount==59)
+    print("PASS 59 independent claims, stale pickup removal and bounded short path requests")
     env.EntityManager = nil
     start(bots)
     lead.dakar.state = "Alive"
@@ -396,6 +445,7 @@ do
     local high = unit(1,1)
     start({high})
     high.dakar.state,high.dakar.left,high.dakar.checkAt,high.dakar.floor = "FreeFall",0,0,30
+    high.dakar.chuteDelay = 15
     local function descend(t,y)
         round.Air(high,{trans=vector.create(80,y,80)},t,0.1,{Face=noop},0)
         return high.move.parachute
@@ -412,6 +462,26 @@ do
     end
     assert(high.dakar.state=="Parachuting")
     print("PASS 15-second canopy gate, suspended soldier does not start ground AI")
+end
+
+do
+    local pilot=unit(1,1)
+    local read=pm.ReadFirestorm
+    function pm:ReadFirestorm()
+        return 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    end
+    start({pilot})
+    local s=pilot.dakar
+    s.state,s.left,s.checkAt="FreeFall",0,0
+    s.inland,s.angle=vector.create(1,0,0),0.5
+    round.Air(pilot,{trans=vector.create(620,500,0)},1,0.1,{Face=noop},0)
+    assert(s.landing.x>620 and s.landing.z>0)
+    pm.ReadFirestorm=read
+    stage,plane=2,0
+    round.Update(2,{pilot},{},0)
+    round.Air(pilot,{trans=vector.create(620,460,0)},2,0.1,{Face=noop},0)
+    assert(s.knownCircle and s.landing.x<620 and math.abs(s.landing.z)>1)
+    print("PASS randomized inland descent switches to inward sector on delayed circle publication")
 end
 
 -- Deployment starts late in an existing server session. Neither the
@@ -443,17 +513,17 @@ do
         aircraft.transform.trans = vector.create(dt*15,500,0)
         round.Update(time,bots,fleet,0)
         if i==100 then auto.player.inVehicle=false end
-        if i==1170 then late.dakar.plan.leaderLeft=time end
-        if i<1170 then late.dakar.plan.leaderAboard=true end
+        if i==470 then late.dakar.plan.leaderLeft=time end
+        if i<470 then late.dakar.plan.leaderAboard=true end
         for _,actor in ipairs(bots) do round.Observe(actor,actor.player.soldier,nil,time,{}) end
-        if i==299 then assert(#calls==0 and auto.dakar.left==origin+10) end
+        if i==199 then assert(#calls==0 and auto.dakar.left==origin+10) end
         round.Report(time,bots,0.001)
     end
-    assert(#calls>8 and late.dakar.tries>0 and late.dakar.tries<8,table.concat(calls,",").." late="..late.dakar.tries)
-    assert(calls[1]>=30 and calls[1]<31 and calls[#calls]>=117 and calls[#calls]<=120)
+    assert(#calls>8 and late.dakar.tries>0 and late.dakar.tries<=8,table.concat(calls,",").." late="..late.dakar.tries)
+    assert(calls[1]>=20 and calls[#calls]<=50)
     assert(auto.dakar.state=="FreeFall" and table.concat(logs):find("native=1"))
     plane = 0
-    print("PASS nonzero round clock, native exit, leader, retry and 120 s cutoff",calls[1],calls[#calls])
+    print("PASS nonzero round clock, native exit, leader, retry and 50 s cutoff",calls[1],calls[#calls])
 end
 
 -- Test actual sequential goals as all runners cross the edge. Positions

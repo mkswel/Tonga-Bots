@@ -24,6 +24,7 @@ local Airborne = require('Objectives/Airborne')
 local Build = require('Objectives/Build')
 local Water = require('Movement/Water')
 local Round = require('FirestormRound')
+local Field = require('FirestormField')
 local FALL_FLAGS = bit32.bor(RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll, RayCastFlags.DontCheckCharacter,
     RayCastFlags.DontCheckPhantoms)
 
@@ -37,14 +38,12 @@ local function isFirestormMode()
     return mode == "DakarSquad0" or mode == "DakarDuo0" or mode == "DakarSolo0"
 end
 
--- Firestorm bots use the Dakar melee slot for the whole life. Keep shared
--- combat systems from selecting a rifle, launcher, grenade or gadget after
--- the spawn loadout has been applied.
-local function enforceFirestormMelee(action)
+-- Only the hangar and pre-deployment phase suppress all equipment.
+local function suppressHangarActions(action)
     if not isFirestormMode() then
         return
     end
-    action.fire = false
+    action.fire, action.melee, action.plate = false, false, false
     action.zoom = false
     action.reload = false
     action.interact = false
@@ -253,6 +252,7 @@ end
 function Bot:Update(deltaTime, soldier, alive, hangar)
     self.lifeTime += deltaTime
     local move, action = self.move, self.action
+    action.plate = false
     move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
     move.sprint, move.jump, move.prone, move.parachute, move.crouch = false, false, false, false, false
     action.fire, action.zoom, action.reload, action.melee, action.interact, action.selectWeapon = false, false, false, false, false, 0
@@ -274,7 +274,7 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
                 end
             end
         end
-        enforceFirestormMelee(action)
+        suppressHangarActions(action)
         self:ApplyInput()
         return
     end
@@ -368,10 +368,15 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     start = Perf.Start()
     local rotation = formal and Round.Goal(self, transform.trans, Clock.now, Water)
     local rotating = formal and self.dakar.rotating
+    if formal then
+        if rotating then Field.Cancel(self,Clock.now)
+        else Field.Prepare(self,soldier,Clock.now) end
+    end
     local goal = rotation
     if not rotating then
         if formal and (self.order.kind == "objective" or self.order.kind == "roam") then
-            goal = Round.Search(self, transform.trans, Clock.now, Water)
+            if self.dakar.item then goal = self.dakar.search
+            else goal = Round.Search(self, transform.trans, Clock.now, Water) end
         else
             if formal then self.dakar.seeking = false end
             goal = self:OrderGoal(transform, deltaTime)
@@ -389,6 +394,7 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     local owner = {
         -- A pouch / crate / own-pouch action, under way or new (UpdateGear): it has the bot for ~2 s.
         gear = function()
+            if formal then return false end
             if self.bounds and self.bounds.outside then
                 return false
             end
@@ -437,6 +443,11 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     }
     -- A bot in a movement test (WindowTest) doesn't fight: it only walks its order.
     local mode, combatGoal, sprint = "order", nil, false
+    if formal and not rotating then
+        owner.field = function(target)
+            return Field.Decide(self,soldier,transform,alive,target,Clock.now,deltaTime,owner)
+        end
+    end
     if rotating and not Melee.IsLocked(self) then
         clearCombatInputState(self)
     elseif not self.passive then
@@ -528,11 +539,12 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     Perf.Stop("idleReport", tailStart)
     -- (What it did this tick, for Heat's DEFENSE report.)
     self.lastBranch, self.lastActivity = branch, self.objective and self.objective.activity
+    if formal then Field.Progress(self,feet,Clock.now,mode,branch) end
     Perf.Stop("movement", start) -- objectives, navigation and steering
     start = Perf.Start()
     Combat.AfterMovement(self, soldier, deltaTime)
     Melee.ApplyInputLock(self, false)
-    enforceFirestormMelee(self.action)
+    if not formal then suppressHangarActions(self.action) end
     self:ApplyPose(soldier, deltaTime)
     self:ApplyInput()
     Perf.Stop("inputPose", start)
@@ -823,6 +835,9 @@ function Bot:ApplyInput()
     self:SetLevel(EntryInputActionEnum.EIADynamicGadget1, action.gadget1 and 1 or 0)
     self:SetLevel(EntryInputActionEnum.EIADynamicGadget2, action.gadget2 and 1 or 0)
     self:SetLevel(EntryInputActionEnum.EIAMedPouch, action.medPouch and 1 or 0)
+    if self.dakar and EntryInputActionEnum.EIAExtraGadget then
+        self:SetLevel(EntryInputActionEnum.EIAExtraGadget, action.plate and 1 or 0)
+    end
     -- Vehicle countermeasure pulse and hold-to-self-repair (X): both EIAFireCountermeasure, the Action of the
     -- InputQueryEntity in Gameplay/Vehicles/Prefabs/PF_VEH_SelfRepair_Refactor (0x5048b09c).
     local cmEIA = EntryInputActionEnum.EIAFireCountermeasure
@@ -841,6 +856,11 @@ function Bot:ApplyInput()
     end
     if EntryInputActionEnum.EIASelectWeapon5 then
         self:SetLevel(EntryInputActionEnum.EIASelectWeapon5, action.selectWeapon == 5 and 1 or 0)
+    end
+    if self.dakar then
+        if EntryInputActionEnum.EIASelectWeapon6 then self:SetLevel(EntryInputActionEnum.EIASelectWeapon6, action.selectWeapon==6 and 1 or 0) end
+        if EntryInputActionEnum.EIASelectWeapon7 then self:SetLevel(EntryInputActionEnum.EIASelectWeapon7, action.selectWeapon==7 and 1 or 0) end
+        if EntryInputActionEnum.EIASelectWeapon9 then self:SetLevel(EntryInputActionEnum.EIASelectWeapon9, action.selectWeapon==9 and 1 or 0) end
     end
     if action.fire then
         Stats.Add("fireTicks")

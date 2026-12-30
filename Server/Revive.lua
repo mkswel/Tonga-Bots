@@ -156,7 +156,10 @@ function Revive.Assign(bots, alive, deltaTime)
             local target = downed[r.id]
             local soldier = bot:Soldier()
             local me = soldier and Perception.Find(alive, bot.player.id)
-            if soldier and bot.player.vehicle then
+            if bot.dakar and (bot.dakar.state~="Alive" or bot.dakar.rotating
+                or not r.player or not r.player.isValid or r.player.teamId~=bot.player.teamId) then
+                drop(bot, "Firestorm rotation or squad changed")
+            elseif soldier and bot.player.vehicle then
                 -- Got into a vehicle: someone else revives (Revive.Update doesn't run in a seat).
                 Stats.Add("reviveDroppedInVehicle")
                 drop(bot, "got into a vehicle")
@@ -219,6 +222,8 @@ function Revive.Assign(bots, alive, deltaTime)
             for _, bot in ipairs(bots) do
                 local ignored = bot.reviveIgnoreId == id and Clock.now < (bot.reviveIgnoreUntil or 0)
                 if not bot.revive and not bot.passive and bot.player.teamId == target.team and bot.player.id ~= id
+                    and (not bot.dakar or (bot.dakar.state=="Alive" and not bot.dakar.rotating
+                        and target.player.teamId==bot.player.teamId))
                     and not ignored and bot:Soldier()
                     and not (bot.drive and (bot.drive.phase == "walking" or bot.drive.phase == "swimming"))
                     and not isHoldingInteract(bot)
@@ -229,15 +234,17 @@ function Revive.Assign(bots, alive, deltaTime)
                     local position = me and me.position or (seat and seat.trans)
                     if position then
                         local distance = flatDistance(position, target.position)
-                        local medic = bot.kitClass == "Medic"
-                        local squadmate = squad ~= 0 and bot.player.squadId == squad
+                        -- Dakar assigns a distinct native team per party, even
+                        -- before the ordinary squad number is replicated.
+                        local medic = not bot.dakar and bot.kitClass == "Medic"
+                        local squadmate = bot.dakar ~= nil or (squad ~= 0 and bot.player.squadId == squad)
                         local profile = Behavior.For(bot.player.teamId)
                         local reach = 1 + (item.human and 0.65 or 0.50) * profile.revive
                         local inRange = (medic and distance < MEDIC_RANGE * reach)
                             or (squadmate and distance < SQUAD_RANGE * reach * (1 + 0.25 * profile.squad) * (item.human and 2 or 1))
                         -- A bot on a recorded route only revives right beside it, so it doesn't leave the route.
                         local onRoute = bot.nav and bot.nav.route ~= nil
-                        if inRange and onRoute and distance > ROUTE_REVIVE_RANGE then
+                        if inRange and onRoute and not bot.dakar and distance > ROUTE_REVIVE_RANGE then
                             inRange = false
                             Stats.Add("reviveSkipOnRoute")
                         end
@@ -336,7 +343,7 @@ function Revive.Update(bot, soldier, transform, deltaTime)
             Stats.Add(type == 1 and "revivesStartedMedic" or "revivesStartedSquad")
             Log.Limited("revive start", string.format("%s reviving %s - %s revive, %.1f m away", bot.name, r.name,
                 type == 1 and "medic" or "squad", distance))
-        elseif r.human then
+        elseif r.human or bot.dakar then
             -- Never drive a player's health state directly (it leaves them stuck in man-down); leave them for the
             -- game's own revive from someone else.
             Stats.Add("reviveRefusals")
@@ -358,7 +365,7 @@ function Revive.Update(bot, soldier, transform, deltaTime)
         r.timer -= deltaTime
         if not r.direct then
             -- Still man-down a second in: the game's revive didn't take, go direct.
-            if r.human then
+            if r.human or bot.dakar then
                 -- A player: only the game's own revive, never the direct health-state path (it leaves them stuck
                 -- down). Give the interaction its full window; if it never takes, let the player be.
                 if r.timer <= 0 then

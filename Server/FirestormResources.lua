@@ -2,6 +2,95 @@
 -- target a player position or hold on to a gameplay entity as a destination.
 local Resources = {}
 local sites, scans, cursor, nextRead, count, errors
+local cells, ring, writeAt, metrics
+local CELL, MAX_DETAILS = 32, 2048
+-- BFV LootPickupType. Some hosts expose the enum as a number, some
+-- return its symbolic name. Unknown metadata is never treated as a gun.
+local types = { [0]="weapon", "gadget", "health", "armor", "ammo", "sidearm",
+    "melee", "throwable", "backpack", "vest", "group" }
+local function itemKind(entity)
+    local raw = entity.data
+    if not raw then return "unknown" end
+    if raw:Is("ArmorVestLootItemEntityData") then return "vest" end
+    local data = LootItemEntityData and LootItemEntityData(raw) or raw
+    local value = data.LootType
+    if type(value) == "number" and types[value] then return types[value] end
+    local symbol = string.lower(tostring(value or "")):match("lootpickuptype_(%a+)")
+    if symbol == "armorvest" then return "vest" end
+    for _,kind in pairs(types) do if kind == symbol then return kind end end
+    local name = string.lower(tostring(data.LootGroupNameSid or ""))
+    if name:find("armorvest",1,true) then return "vest" end
+    for _,kind in pairs(types) do
+        if kind ~= "group" and name:find(kind,1,true) then return kind end
+    end
+    return "unknown"
+end
+
+local function cellKey(x,z)
+    return x*4096+z
+end
+
+-- Keep exact horizontal AND vertical positions for the final approach.
+-- The strategic 60 m index alone loses every item behind the first one.
+local function detail(at, kind, scan, now)
+    local cell = cellKey(math.floor(at.x/CELL),math.floor(at.z/CELL))
+    local id = string.format("%s/%d/%d/%d",kind,math.floor(at.x*2),math.floor(at.y*2),math.floor(at.z*2))
+    local bucket = cells[cell]
+    local item = bucket and bucket[id]
+    if not item then
+        writeAt = writeAt%MAX_DETAILS+1
+        local old = ring[writeAt]
+        if old then
+            local row = cells[old.cell]
+            row[old.id] = nil
+            if not next(row) then cells[old.cell] = nil end
+            old.expires = 0
+            old.owner = nil
+        end
+        item = {id=id,cell=cell,kind=kind,at=at,scan=scan}
+        ring[writeAt] = item
+        cells[cell] = cells[cell] or {}
+        cells[cell][id] = item
+    end
+    item.seen, item.expires = scan.pass, now+45
+    metrics.details += 1
+    if kind == "unknown" then metrics.unknown += 1 end
+end
+
+function Resources.Available(item, now)
+    return item.expires > now and item.seen >= item.scan.completed and (item.blocked or 0) <= now
+end
+
+function Resources.Nearby(s, feet, now, scoreItem, allowed)
+    local cx,cz = math.floor(feet.x/CELL),math.floor(feet.z/CELL)
+    local best,score
+    local checked = 0
+    for x=cx-1,cx+1 do
+        for z=cz-1,cz+1 do
+            local row = cells[cellKey(x,z)]
+            if not row then continue end
+            for _,item in pairs(row) do
+                checked += 1
+                if checked>192 then break end
+                if not Resources.Available(item,now)
+                    or (item.reserved and item.reserved > now and item.owner ~= s) then continue end
+                local delta = item.at-feet
+                local d = delta.x^2+delta.z^2+delta.y^2*3
+                if d > CELL^2 or math.abs(delta.y)>7 then continue end
+                local cost = scoreItem(s,item.kind,now)
+                if cost and (not score or d+cost < score) and allowed(feet,item.at,now) then
+                    best,score = item,d+cost
+                end
+            end
+        end
+    end
+    if best then best.owner,best.reserved = s,now+3 end
+    return best
+end
+
+function Resources.Metrics()
+    return metrics
+end
 
 local function special(value)
     local name = string.lower(tostring(value or "")):gsub("[^a-z0-9]", "")
@@ -15,6 +104,7 @@ local function capture(entity)
     local point = CapturePointEntity(entity)
     if point and point.isEnabled and point.isCaptureEnabled and not point.isLocked
         and not point.isControlled then return point.transform, 3 end
+    return nil
 end
 
 local function interaction(entity)
@@ -27,6 +117,7 @@ local function interaction(entity)
             return it.transform, 3
         end
     end
+    return nil
 end
 
 local function dakar(entity)
@@ -35,6 +126,7 @@ local function dakar(entity)
         and special(DakarInteractionEntityData(data).InteractionStringId) then
         return entity.transform, 3
     end
+    return nil
 end
 
 local function group(entity)
@@ -51,6 +143,8 @@ local function item(entity)
 end
 
 function Resources.Reset()
+    cells, ring, writeAt = {}, {}, 0
+    metrics = {details=0,unknown=0,attempts=0,confirmed=0,doors=0,heal=0,plate=0,recover=0}
     sites, cursor, nextRead, count, errors = {}, 0, 0, 0, 0
     scans = {
         {kind="ServerCapturePointEntity", read=capture, at=0},
@@ -58,13 +152,38 @@ function Resources.Reset()
         {kind="ServerDakarInteractionEntity", read=dakar, at=0},
         {kind="ServerLootGroupEntity", read=group, at=0},
         {kind="ServerLootItemEntity", read=item, at=0},
+        {kind="ServerArmorVestLootItemEntity", read=item, at=0},
     }
+    for _,scan in ipairs(scans) do scan.pass,scan.completed = 1,0 end
 end
 
-local function record(tf, rank, now)
+local function record(tf, rank, now, scan, entity)
     local at = tf and tf.trans
     if not at or math.abs(at.x) > 32000 or math.abs(at.z) > 32000
         or at.y < -150 or at.y > 800 or (at.x == 0 and at.z == 0) then return end
+    if rank == 1 then
+        local ok,kind = pcall(itemKind,entity)
+        if scan.kind == "ServerArmorVestLootItemEntity" then kind,ok = "vest",true end
+        if not ok then kind = "unknown" end
+        if kind ~= "melee" and kind ~= "group" then
+            detail(at,kind,scan,now)
+            -- Promote a cluster on the same floor without an extra
+            -- entity sweep. Count each item once per iterator pass.
+            local key = string.format("%d/%d/%d",math.floor(at.x/16),math.floor(at.y/3),math.floor(at.z/16))
+            local bucket = scan.density
+            if not bucket then
+                bucket = {}
+                scan.density = bucket
+            end
+            if (scan.densityCount or 0)<MAX_DETAILS then
+                bucket[key] = (bucket[key] or 0)+1
+                scan.densityCount = (scan.densityCount or 0)+1
+                if bucket[key]>=3 then rank = 2 end
+            end
+        end
+    elseif rank==3 and (scan.read==interaction or scan.read==dakar) then
+        detail(at,"container",scan,now)
+    end
     -- Coalesce dense collections of pickups. A special site can displace
     -- ordinary loot even if all slots are occupied.
     local key = math.floor(at.x/60)*2048 + math.floor(at.z/60)
@@ -94,12 +213,14 @@ local function scanBatch(scan, now)
     for _=1,12 do
         local entity = it and it:Next()
         if not entity then
+            scan.density,scan.densityCount = nil,0
+            scan.completed,scan.pass = scan.pass,scan.pass+1
             scan.iterator, scan.at = nil, now+5
             break
         end
         if entity.isValid ~= false then
             local tf, rank = scan.read(entity)
-            if tf then record(tf, rank, now) end
+            if tf then record(tf, rank, now, scan, entity) end
         end
     end
 end
@@ -112,6 +233,7 @@ function Resources.Update(now, pressure)
         local scan = scans[cursor]
         if now >= scan.at then
             if not pcall(scanBatch, scan, now) then
+            scan.density,scan.densityCount = nil,0
                 scan.iterator, scan.at = nil, now+30
                 errors += 1
             end

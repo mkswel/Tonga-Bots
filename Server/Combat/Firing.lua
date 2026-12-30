@@ -222,7 +222,8 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         end
     end
 
-    if isFirestormMode() then
+    if isFirestormMode() and (not bot.dakar or not bot.dakar.armed or not live
+        or (live.slot~=0 and live.slot~=1) or (live.loaded<=0 and live.spare<=0)) then
         action.fire = false
         action.zoom = false
         action.reload = false
@@ -231,9 +232,6 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         action.gadget2 = false
         action.medPouch = false
         action.selectWeapon = 0
-        if onTarget then
-            Melee.TryFirestormAttack(bot, combat, action, soldier, target, aim, live)
-        end
         return
     end
     if not onTarget then

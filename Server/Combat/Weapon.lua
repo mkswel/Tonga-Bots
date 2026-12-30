@@ -125,7 +125,7 @@ end
 -- Sidearm 35 m (pistols miss at range); automatics 2x the falloff end, at least 70 m (falloff end is minimum damage,
 -- not zero); semi / bolt guns no limit.
 function Weapon.HoldFireRange(combat, profile)
-    if isFirestormMode() then
+    if isFirestormMode() and not combat.firestormArmed then
         return 2.2
     end
     if combat.onSidearm then

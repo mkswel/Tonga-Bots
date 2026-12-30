@@ -689,7 +689,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
         eye = feet + vector.create(0, eyeHeight, 0), fwdX = fwdX, fwdZ = fwdZ, transform = transform }
 
     -- A grenade throw in progress owns the view and holds still - before scan, interact holds, gear and anti-tank.
-    if Grenades.Update(bot, soldier, me, deltaTime) then
+    if (not owner.field or bot.dakar.armed) and Grenades.Update(bot, soldier, me, deltaTime) then
         clearZoom(combat)
         return "hold"
     end
@@ -709,6 +709,15 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     combat.prevLastSeenTimer = combat.lastSeenTimer
     local visible = target ~= nil and combat.targetVisible == true
     checkHumanHit(bot, combat, alive, me, target, visible)
+    -- Perception is useful even without ammunition. The field controller
+    -- can return to navigation before generic fight/watch takes ownership.
+    if owner.field and not (bot.dakar.armed and AntiTank.Busy(bot)) then
+        local how,point,run = owner.field(visible and target or nil)
+        if how then
+            clearZoom(combat)
+            return how,point,run
+        end
+    end
     -- An active objective interact hold (isHoldingInteract: rush.hold, i.e. arming or defusing through Rush.lua; not
     -- Outpost's outpostHold) goes on before gear, anti-tank or revives (dropping interact restarts the timer).
     local commitChecked = false
@@ -728,14 +737,17 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
         return "owned", "gear action"
     end
     -- Infantry against armour (AntiTank.lua): runs after Targeting so hunting / mine walks yield to visible infantry.
-    local mode, goal, sprint = AntiTank.Update(bot, soldier, combat, me, deltaTime)
+    local mode, goal, sprint
+    if not owner.field or bot.dakar.inv.gadget>0 or bot.dakar.inv.throwable>0 or AntiTank.Busy(bot) then
+        mode, goal, sprint = AntiTank.Update(bot, soldier, combat, me, deltaTime)
+    end
     if mode then
         clearZoom(combat)
         return mode, goal, sprint
     end
     if visible then
         -- Close to a downed teammate (or already reviving): finish the job even with an enemy in view.
-        if owner.reviveUnderFire() then
+        if not owner.field and owner.reviveUnderFire() then
             clearZoom(combat)
             return "owned", "revive under fire"
         end
@@ -769,7 +781,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     end
     combat.flagPush = false
     combat.rushPush, combat.rushPushTarget, combat.rushPushObjective = false, nil, nil
-    if owner.revive() then
+    if not owner.field and owner.revive() then
         return "owned", "revive"
     end
     -- Rush, own objective armed within 120 m: the rally and the defuse come before watching where an enemy was.
@@ -791,11 +803,19 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
             return "hold"
         end
     end
-    if Grenades.Consider(bot, soldier, combat, me, alive, deltaTime) then
+    if (not owner.field or bot.dakar.inv.throwable>0) and
+        (Grenades.Consider(bot, soldier, combat, me, alive, deltaTime)
+        or (owner.field and combat.lastSeen and combat.lastSeenTimer>0
+            and Grenades.Flush(bot,soldier,combat,me,alive,deltaTime))) then
         Grenades.Update(bot, soldier, me, deltaTime)
         return "hold"
     end
     -- With no gun, watching a lost target for a suppressing burst just delays the order.
+    if owner.field then
+        local hunt = bot.dakar.hunt
+        if hunt and (hunt.x-feet.x)^2+(hunt.z-feet.z)^2>49 then return "navigate",hunt,true end
+        return "order"
+    end
     if bot.meleeOnly then
         return "order"
     end
@@ -858,7 +878,7 @@ function Combat.AfterMovement(bot, soldier, deltaTime)
     if bot.combat and bot.move then
         bot.combat.movedLastTick = math.abs(bot.move.forward) > 0.1 or math.abs(bot.move.strafe) > 0.1
     end
-    if bot.meleeOnly then
+    if bot.meleeOnly or (bot.dakar and (bot.dakar.use or not bot.dakar.armed)) then
         return
     end
     -- Busy: a grenade or gadget out, a revive, or interact held (a weapon switch cancels an MCOM arm / defuse hold).

@@ -984,6 +984,9 @@ end
 function AntiTank.Update(bot, soldier, combat, me, deltaTime)
     local s = bot.antiTank
     local team = bot.player.teamId
+    if bot.dakar and not spotted[team] then
+        spotted[team],squadClaims[team],rocketClaims[team],lastSpotPruneAt[team] = {},{},{},-1e9
+    end
     local profile = Behavior.For(team)
     local nearbyArmour = UNSPOTTED_HUNT_RANGE * profile.huntScale
     local spotRange = SPOT_RANGE * profile.huntScale

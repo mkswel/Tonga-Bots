@@ -1,8 +1,8 @@
 -- Server simulation only. State belongs to one map/round, never to a reusable player ID.
 local Round = {}
 local Resources = require('FirestormResources')
-local searchBudget, rotationBudget, upgradeBudget, roundAt
-local EXIT_START, EXIT_END, CHUTE_DELAY = 30, 120, 15
+local searchBudget, rotationBudget, upgradeBudget, localBudget, roundAt
+local EXIT_START, EXIT_END = 20, 50
 local phase, locked, plans, zone, route, planes, stats
 local nextRead, nextReport, nextBoard, nextExit, flightAt, lastFlight
 local log, load, worst, lastZone, lastSignal, previousRoute, movingAt, flightVehicle
@@ -50,6 +50,10 @@ local function takeSlot(q, s, now)
     return true
 end
 
+function Round.LocalSlot(s,now)
+    return takeSlot(localBudget,s,now)
+end
+
 function Round.Reset(bots, notice, over)
     for _, bot in ipairs(bots) do bot.dakar = nil end
     phase, locked, plans, zone, route, planes = nil, false, {}, nil, nil, {}
@@ -60,6 +64,7 @@ function Round.Reset(bots, notice, over)
     Resources.Reset()
     priority, roundAt = nil, nil
     searchBudget, rotationBudget, upgradeBudget = budget(0.025), budget(0.02), budget(0.05)
+    localBudget = budget(0.02)
     stats = { shore=0, assignments=0, visits=0, detours=0, boarded=0, refused=0, attempts=0, exits=0, jumps=0, drops=0, landed=0,
         safe=0, blocked=0, sea=0, invalidArea=0, nativeExits=0, waterLandings=0, airLosses=0, missing=0, airRays=0, failedPath=0, offMesh=0, outside=0, wet=0,
         chutes=0, eliminated=0, snaps=0, misses=0, reads=0, stalled=0 }
@@ -76,18 +81,35 @@ local function lock(bots, now)
     transition("Deployment")
     nextReport = now + 5
     stats.participants = #bots
+    local groups = {}
     for _, bot in ipairs(bots) do
         local player = bot.player
         local plan = plans[player.teamId]
         if not plan then
             local angle = math.random() * math.pi * 2
-            plan = { slot = math.random(), order = 0,
+            plan = { order = 0, turn = (math.random()-0.5)*1.9,
                 dx = math.cos(angle), dz = math.sin(angle) }
             plans[player.teamId] = plan
+            table.insert(groups, plan)
         end
         bot.dakar = { state="Waiting", plan=plan, offset=plan.order * 0.12,
             hangar=bot.dakar and bot.dakar.hangar, tries=0, nextTry=0, boards=0 }
         plan.order += 1
+    end
+    -- One shuffle for the entire flight. A mixed squad only occupies as
+    -- much of the time line as its bot passengers. Reserve the tail for
+    -- seat polling, member offsets and a retry.
+    for i=#groups,2,-1 do
+        local j = math.random(i)
+        groups[i], groups[j] = groups[j], groups[i]
+    end
+    local assigned = 0
+    for _,plan in ipairs(groups) do
+        local fraction = (0.2 + 0.6*math.random()) * plan.order
+        plan.slot = (assigned + fraction)/#bots
+        plan.earliest = EXIT_START + (EXIT_END-EXIT_START-1.2)*assigned/#bots
+        plan.due = EXIT_START + (EXIT_END-EXIT_START-1.2)*plan.slot
+        assigned += plan.order
     end
 end
 
@@ -217,6 +239,7 @@ local function sampleAircraft(id, at, now)
         peak("terrain", started)
     end
     if track.inland and now <= track.check + 0.15 then return track end
+    return nil
 end
 
 local function jumpDue(s, now, team, vehicle)
@@ -248,18 +271,11 @@ local function jumpDue(s, now, team, vehicle)
     -- The round clock starts when native warmup ends. Never let a leader,
     -- an early stretch of land or a retry bypass either end of the window.
     if elapsed < EXIT_START then return false end
-    local measured = route and movingAt and now-movingAt <= 0.5
-    if measured and (route.t < 0.12 or route.t > 0.88) then return false end
     if not plan.jump then
-        -- The plane can disappear before 120 s. On unmeasured flights
-        -- distribute first attempts through 75 s and keep time for retries.
-        local slotEnd = measured and EXIT_END-2 or 75
-        local due = elapsed >= EXIT_START + plan.slot*(slotEnd-EXIT_START)
-        local late = elapsed >= slotEnd or (measured and route.t >= 0.76)
-        if plan.leaderLeft or (inland >= 60 and (late or (not plan.leaderAboard and due))) then
-            plan.jump = now
-        end
+        if inland < 60 or elapsed < (plan.leaderLeft and plan.earliest or plan.due) then return false end
+        plan.jump = now
     end
+    s.inland = track.ahead - track.ground
     s.landing, s.floor = track.ahead, math.max(track.ground.y, track.ahead.y)
     return plan.jump and now >= plan.jump + s.offset
 end
@@ -336,7 +352,10 @@ local function board(bot, s, now, spawner, soldier)
     local chosen
     for _, plane in ipairs(planes) do
         if plane.vehicle.isValid and #plane.free > 0 then
-            if s.plan.plane == plane.vehicle.uniqueId then chosen = plane break end
+            if s.plan.plane == plane.vehicle.uniqueId then
+                chosen = plane
+                break
+            end
             if not chosen or #plane.free > #chosen.free then chosen = plane end
         end
     end
@@ -365,6 +384,9 @@ end
 
 local function falling(s, now)
     s.state, s.left, s.checkAt = "FreeFall", now, now + 0.4
+    -- Reserve one 10 Hz air tick at the end of the 8-18 s window.
+    s.chuteDelay = 8 + math.random()*9.9
+    s.angle = s.plan.turn + (math.random()-0.5)*0.26
     s.inAir = true
     s.hangar, s.missing = nil, nil
     stats.jumps += 1
@@ -456,12 +478,48 @@ end
 
 -- Use the soldier's actual change in height. A key press alone does not
 -- prove that the canopy opened. Ground contact must persist across samples.
+-- One candidate per phase (before/after publication of the first circle).
+-- Until the circle exists use the measured inland bearing. Never invent
+-- a map centre or force a departure when the aircraft is over water.
+local function chooseLanding(bot, s, feet, now)
+    local c = zone and now-zone.at <= 2 and zone.current
+    if s.aimed and (not c or s.knownCircle) then return end
+    if c and not s.knownCircle and s.landing and
+        (s.landing.x-feet.x)*(c.x-feet.x)+(s.landing.z-feet.z)*(c.z-feet.z)<0 then
+        s.landing = feet
+    end
+    if now < nextTerrain or not RaycastManager.Raycast then return end
+    nextTerrain = now + 0.06
+    s.aimed, s.knownCircle = true, c ~= nil
+    local dx, dz = s.plan.dx, s.plan.dz
+    if s.inland then dx, dz = s.inland.x, s.inland.z end
+    local length = 140 + 90*math.random()
+    if c then
+        dx, dz = c.x-feet.x, c.z-feet.z
+        local d = math.sqrt(dx*dx+dz*dz)
+        if d < 12 then dx, dz = s.plan.dx, s.plan.dz
+        else length = math.min(length, d*0.85) end
+        length = math.min(length, c.radius*0.6)
+    end
+    local angle = math.atan2(dz,dx) + (s.angle or 0)
+    local candidate = feet + vector.create(math.cos(angle)*length,0,math.sin(angle)*length)
+    local land = landBelow(candidate)
+    if land and (not c or (land.x-c.x)^2+(land.z-c.z)^2<=c.radius^2)
+        and not Game:IsOutsideCombatArea(land,bot.player.teamId) then
+        s.landing, s.floor = land, land.y
+    elseif c and (not s.landing or (s.landing.x-feet.x)*dx+(s.landing.z-feet.z)*dz < 0) then
+        s.landing = feet
+    end
+end
+
 function Round.Air(bot, tf, now, dt, steering, flags)
     local s = bot.dakar
     if s.state == "Alive" then return false end
     if s.state ~= "FreeFall" and s.state ~= "Parachuting" then return true end
     local feet = tf.trans
     local elapsed = now - s.left
+    chooseLanding(bot, s, feet, now)
+    s.chuteDelay = s.chuteDelay or 8 + math.random()*9.9
     if s.landing then
         local dx, dz = s.landing.x - feet.x, s.landing.z - feet.z
         local d2 = dx*dx + dz*dz
@@ -475,7 +533,7 @@ function Round.Air(bot, tf, now, dt, steering, flags)
         steering.Face(bot, tf, s.plan.dx, s.plan.dz, dt)
         bot.move.forward = 0.35
     end
-    if now >= s.checkAt then
+    if now >= s.checkAt or (not s.pressed and elapsed >= s.chuteDelay and s.state=="FreeFall" and s.at ~= now) then
         s.checkAt = now + 0.18 + load * 0.08
         local speed = s.y and (feet.y-s.y)/math.max(0.01, now-s.at) or 0
         s.y, s.at = feet.y, now
@@ -486,9 +544,10 @@ function Round.Air(bot, tf, now, dt, steering, flags)
         end
         -- Count from observed seat departure, including automatic exits.
         -- Do not toggle a canopy the game has already opened.
-        if s.state == "FreeFall" and speed < -7 and elapsed >= CHUTE_DELAY and not s.pressed then
+        if s.state == "FreeFall" and speed < -7 and elapsed >= s.chuteDelay and not s.pressed then
             stats.presses = (stats.presses or 0) + 1
             stats.minDelay = math.min(stats.minDelay or elapsed, elapsed)
+            stats.maxDelay = math.max(stats.maxDelay or elapsed, elapsed)
             s.pressed, s.pressUntil = now, now + 0.15
         elseif speed < -10 and s.pressed and s.state == "FreeFall" and not s.retried and now - s.pressed >= 0.85 then
             s.retried, s.pressUntil = true, now + 0.15
@@ -771,22 +830,27 @@ function Round.Goal(bot, feet, now, water)
 end
 
 function Round.Report(now, bots, elapsed)
-    worst = math.max(worst, elapsed)
+    worst = math.max(worst or 0, elapsed)
     if not locked or now < nextReport then return end
     nextReport = now + 8
     local counts = { Waiting=0, OnPlane=0, FreeFall=0, Parachuting=0, Alive=0, Downed=0 }
     local rotating, outside, aircraft = 0, 0, 0
     local edge, stopped, noGoal, exploring = 0, 0, 0, 0
+    local armed, moving, held, approaching = 0, 0, 0, 0
     for id in pairs(transports) do if id ~= "route" then aircraft += 1 end end
     for _, bot in ipairs(bots) do
         local s = bot.dakar
         if s and counts[s.state] then counts[s.state] += 1 end
         if s and s.state == "Alive" then
+            if s.armed then armed += 1 end
+            if s.walking then moving += 1 end
+            if s.branch=="combat hold" then held += 1 end
+            if s.item then approaching += 1 end
             if s.rotating then rotating += 1 end
             if s.outside then outside += 1 end
             if s.edge then edge += 1 end
             if s.search then exploring += 1 end
-            if not s.goal and not s.search then noGoal += 1 end
+            if not s.goal and not s.search and not s.item and not s.follow and not s.hunt then noGoal += 1 end
             if s.position and s.lastReport and distance(s.position,s.lastReport) < 3 then stopped += 1 end
             s.lastReport = s.position
         end
@@ -800,8 +864,8 @@ function Round.Report(now, bots, elapsed)
         stats.attempts, stats.exits, stats.nativeExits, stats.drops, stats.jumps, counts.FreeFall + counts.Parachuting,
         stats.chutes, stats.landed, stats.waterLandings, stats.airRays))
     if counts.OnPlane > 0 or counts.FreeFall + counts.Parachuting > 0 or not stats.reportedLanding then
-        log(string.format("Firestorm schedule: elapsed=%.2f firstExit=%.2f lastExit=%.2f presses=%d minDelay=%.2f",
-            now-roundAt, stats.firstExit or -1, stats.lastExit or -1, stats.presses or 0, stats.minDelay or -1))
+        log(string.format("Firestorm schedule: elapsed=%.2f firstExit=%.2f lastExit=%.2f presses=%d minDelay=%.2f maxDelay=%.2f",
+            now-roundAt, stats.firstExit or -1, stats.lastExit or -1, stats.presses or 0, stats.minDelay or -1, stats.maxDelay or -1))
         stats.reportedLanding = stats.landed > 0
     end
     log(string.format("Firestorm movement: stage=%d outside=%d rotating=%d alive=%d downed=%d eliminated=%d preLanding=%d missing=%d",
@@ -817,6 +881,9 @@ function Round.Report(now, bots, elapsed)
         local active, special, errors = Resources.Count(now)
         log(string.format("Firestorm resources: sites=%d special=%d assignments=%d visits=%d detours=%d errors=%d scan=%.2fms",
             active, special, stats.assignments, stats.visits, stats.detours, errors, peaks.resources or 0))
+        local m = Resources.Metrics()
+        log(string.format("Firestorm field: armed=%d moving=%d hold=%d approaching=%d details=%d unknown=%d attempts=%d gains=%d doors=%d heal=%d plate=%d recover=%d",
+            armed,moving,held,approaching,m.details,m.unknown,m.attempts,m.confirmed,m.doors,m.heal,m.plate,m.recover))
     end
     table.clear(peaks)
     worst = 0
