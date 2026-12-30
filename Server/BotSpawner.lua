@@ -295,13 +295,11 @@ local teamSides = {}
 
 -- The spawn points / team spawners read for each team, kept a second (spawnPoints / teamSpawners below).
 local pointsCache, spawnersCache = {}, {}
-local basePoints, basePointCount = {}, -1 -- (noteBasePoints below)
 
 function BotSpawner.OnLevelLoaded()
     ServerRules.Reset()
     teamSides = {}
     pointsCache, spawnersCache = {}, {}
-    basePoints, basePointCount = {}, -1
     shipBorneCache = {}
     spotCache = {}
     refusedBeacons = {}
@@ -467,43 +465,18 @@ function BotSpawner.SelectKit(bot)
     return false
 end
 
--- readSpawnPoints: the game's spawn spots teamId may use, per HQ or held, in-play flag: { name, hq, spots, spawner,
--- position }; also per point why it gave none, and the flags the team doesn't hold ({ position }, to face).
--- HQ bases: the capture points already owned and captured when the point set appears (a new set = a new count). In
--- Rush every point starts owned, so no Rush point is a spawn flag. (OnLevelLoaded clears basePoints / basePointCount.)
-local function noteBasePoints()
-    local list = {}
-    local iterator = EntityManager:GetIterator("ServerCapturePointEntity")
-    local entity = iterator:Next()
-    while entity do
-        table.insert(list, CapturePointEntity(entity))
-        entity = iterator:Next()
-    end
-    if #list ~= basePointCount then
-        basePointCount = #list
-        basePoints = {}
-        for _, point in ipairs(list) do
-            if (point.team or 0) ~= 0 and point.isControlled then
-                basePoints[point.uniqueId] = true
-            end
-        end
-    end
-end
-
 local function readSpawnPoints(teamId)
-    noteBasePoints()
     local points, why, others = {}, {}, {}
     local iterator = EntityManager:GetIterator("ServerCapturePointEntity")
     local entity = iterator:Next()
     while entity do
         local point = CapturePointEntity(entity)
-        local hq = basePoints[point.uniqueId] == true
-        -- A "base" the game makes capturable is a flag (a team can start holding real flags). Not in sector modes,
-        -- where it kept the next sector from opening.
-        if hq and point.isCaptureEnabled and point.isEnabled and not point.isLocked and not GameMode.HasSectors() then
-            basePoints[point.uniqueId] = nil
-            hq = false
-        end
+        -- Live classification from Points (refreshed before bots think): HQ bases, or active flags the team owns and
+        -- controls. Breakthrough's attackers get no flag deploy points; a defender's old-sector flag is not capturable
+        -- and so is no longer a deploy point after its sector falls. (It used to stay on the static base list forever.)
+        local live = Points.Get(point.uniqueId)
+        local kind = Points.DeployKind(live, teamId)
+        local hq = kind == "hq"
         local spawner = point:GetSpawner(teamId)
         local spots, total = {}, 0
         if spawner then
@@ -514,8 +487,7 @@ local function readSpawnPoints(teamId)
                 end
             end
         end
-        local heldFlag = not hq and point.team == teamId and point.isControlled and point.isEnabled
-        local usable = (hq or heldFlag) and spawner and spawner.isEnabled and spawner.team == teamId
+        local usable = kind ~= nil and spawner and spawner.isEnabled and spawner.team == teamId
         -- The game's flag name, else its flag id (some names read empty), for the log lines.
         local name = point.name
         if type(name) ~= "string" or name == "" then
@@ -523,13 +495,13 @@ local function readSpawnPoints(teamId)
         end
         local position = point.transform and point.transform.trans
         if usable and #spots > 0 then
-            table.insert(points, { name = name, hq = hq, spots = spots, spawner = spawner, position = position,
+            table.insert(points, { name = name, hq = hq, kind = kind, spots = spots, spawner = spawner, position = position,
                 point = point, uniqueId = point.uniqueId })
-        elseif not hq and not heldFlag and position then
+        elseif not hq and position and not (live and Points.Secured(live, teamId)) then
             table.insert(others, { position = position })
         end
-        table.insert(why, string.format("%s (%s, owner %s): spawner %s%s, %d of %d spots usable", name,
-            hq and "HQ" or "flag", tostring(point.team), spawner and "yes" or "none",
+        table.insert(why, string.format("%s (%s, owner %s, deploy %s): spawner %s%s, %d of %d spots usable", name,
+            hq and "HQ" or "flag", tostring(point.team), tostring(kind), spawner and "yes" or "none",
             spawner and string.format(" team %s enabled %s", tostring(spawner.team), tostring(spawner.isEnabled)) or "",
             #spots, total))
         entity = iterator:Next()
@@ -665,6 +637,44 @@ end
 
 -- The team's own spawn points through the engine: each in turn from a rotating start, the first that spawns.
 -- points = all, or one flag's. 0 = spawned, else the last result.
+-- A cached deploy point is only still valid if its capture point and spawner still belong to the team and the live
+-- Points state still classifies it as the same kind (HQ or a held active-sector flag). This closes the window in
+-- which the 1 s spawn-point cache can outlive a flag capture/colour change or a sector fall.
+local function isSpawnPointStillEligible(flag, teamId, wantKind)
+    local ent = flag.point
+    if ent then
+        if ent.isValid == false or ent.team ~= teamId or not ent.isControlled or not ent.isEnabled then
+            return false
+        end
+    end
+    local sp = flag.spawner
+    if sp then
+        if sp.isValid == false or not sp.isEnabled or sp.team ~= teamId then
+            return false
+        end
+    end
+    if flag.uniqueId ~= nil then
+        local live = Points.Get(flag.uniqueId)
+        if not live then
+            return false
+        end
+        local kind = Points.DeployKind(live, teamId)
+        if not kind then
+            return false
+        end
+        if wantKind then
+            if kind ~= wantKind then
+                return false
+            end
+        elseif flag.hq and kind ~= "hq" then
+            return false
+        elseif not flag.hq and kind ~= "flag" then
+            return false
+        end
+    end
+    return true
+end
+
 local spawnRotation = 0
 local function nativeSpawn(player, points)
     local result = 4
@@ -676,7 +686,7 @@ local function nativeSpawn(player, points)
     end
     for i = 0, #points - 1 do
         local point = points[(spawnRotation + i) % #points + 1]
-        if point.spawner and point.spawner.isValid then
+        if point.spawner and point.spawner.isValid and isSpawnPointStillEligible(point, player.teamId) then
             local start = Perf.Start()
             result = player:SpawnOnSpawnPoint(point.spawner) -- (TEST PERF spawnNative: the engine's own deploy)
             Perf.Stop("spawnNative", start)
@@ -720,25 +730,7 @@ end
 
 -- Verifies a cached spawn flag still belongs to `teamId`, is controlled and enabled, and has an enabled team spawner.
 local function isFlagStillEligible(flag, teamId)
-    local ent = flag.point
-    if ent then
-        if ent.isValid == false or ent.team ~= teamId or not ent.isControlled or not ent.isEnabled then
-            return false
-        end
-    end
-    local sp = flag.spawner
-    if sp then
-        if sp.isValid == false or not sp.isEnabled or sp.team ~= teamId then
-            return false
-        end
-    end
-    if flag.uniqueId ~= nil then
-        local live = Points.Get(flag.uniqueId)
-        if live and (not live.enabled or not Points.Secured(live, teamId)) then
-            return false
-        end
-    end
-    return true
+    return isSpawnPointStillEligible(flag, teamId, "flag")
 end
 
 -- Manual nearFlag placement is skipped if the flag is contested, threatened, or has any enemy within 40 m so a
@@ -1299,7 +1291,9 @@ local function spawnTransform(bot)
         end
     end
     -- Safe teammate fallback in flag modes when flag spawn was skipped or unavailable (not gated on SquadSpawnChance).
-    if not firstSectorDefender and #flags > 0 then
+    -- Not in Breakthrough: a non-squad teleport beside a teammate standing on an old captured/contested point would
+    -- bypass the sector/ownership rules above; squadmate and beacon spawns stay (they are the game's own deploy paths).
+    if not firstSectorDefender and #flags > 0 and GameMode.Current() ~= "Breakthrough" then
         local transform, mate = besideTeammate(player, false, nil, nil, personalTargets, nil, TEAMMATE_ENEMY_CLEARANCE,
             triedMates, probeBudget)
         if transform then
@@ -1515,6 +1509,16 @@ function BotSpawner.SpawnSteps(bot)
     Log.Limited("spawned", string.format("%s spawned on team %d at %s [%.1f, %.1f, %.1f] as %s with [%s]", bot.name,
         bot.player.teamId, where, at.x, at.y, at.z, tostring(bot.kit.KitId), plan.summary))
     return true
+end
+
+-- Offline tests / diagnostics: the team's deployable capture points right now, and the live re-check used before
+-- deploying a cached point (so a flag captured or a sector fallen since the read is refused).
+function BotSpawner.ReadSpawnPoints(teamId)
+    return spawnPoints(teamId)
+end
+
+function BotSpawner.IsPointStillEligible(point, teamId)
+    return isSpawnPointStillEligible(point, teamId)
 end
 
 return BotSpawner

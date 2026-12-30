@@ -56,6 +56,26 @@ function Points.IsBase(p)
     return bases[p.key] == true
 end
 
+-- Which kind of deploy point this is for `teamId` right now: "hq", "flag" or nil.
+-- HQ bases are live (Points.IsBase), so a flag the defenders owned at level start no longer counts as an HQ after it
+-- changes hands. A flag is only a deploy point while it is an active, capturable objective of the team. In
+-- Breakthrough only the defending team reaches objectives by deploying: attackers use their HQ, squad and beacons.
+function Points.DeployKind(p, teamId)
+    if not p or not p.enabled or (teamId ~= 1 and teamId ~= 2) then
+        return nil
+    end
+    if Points.IsBase(p) then
+        return (p.team == teamId and p.controlled) and "hq" or nil
+    end
+    if not Points.IsCapturable(p) or p.team ~= teamId or not p.controlled then
+        return nil
+    end
+    if GameMode.Current() == "Breakthrough" and teamId ~= Points.DefenderTeam() then
+        return nil
+    end
+    return "flag"
+end
+
 -- Capturable right now: Enabled and CaptureEnabled, not locked. Never in Rush, where the points beside the MCOMs stay
 -- capturable after they are destroyed.
 function Points.IsCapturable(p)
@@ -154,10 +174,15 @@ local function track(points)
         local capturable = Points.IsCapturable(p)
         local stagingSectorFlag = sectors and p.enabled and wasDisabled[p.key] and p.hasLabel
             and (GameMode.Current() ~= "Breakthrough" or defenderTeam == 0 or p.team == defenderTeam)
-        if bases[p.key] and (capturable or stagingSectorFlag) then
+        -- Breakthrough: every labelled, team-owned point is a flag (the defenders start holding them all); only the
+        -- unnamed spawn bases are HQs. Demote them even if the game leaves a later sector's flag enabled but not yet
+        -- capturable, so it can never serve as an HQ deploy point before its sector opens.
+        local breakthroughFlag = GameMode.Current() == "Breakthrough" and p.hasLabel and p.team ~= 0
+        if bases[p.key] and (capturable or stagingSectorFlag or breakthroughFlag) then
             bases[p.key] = nil
             Log.Limited("base became flag", "objectives: " .. describe(p)
-                .. (capturable and " became capturable" or " enabled in sector mode") .. " - a flag, not an HQ base")
+                .. (capturable and " became capturable" or (breakthroughFlag and not stagingSectorFlag)
+                    and " is a labelled Breakthrough flag" or " enabled in sector mode") .. " - a flag, not an HQ base")
         end
         if p.enabled then
             if (enabledAt[p.key] or 0) == 0 and (not before or bit32.band(before.bits, 0x02) == 0) then

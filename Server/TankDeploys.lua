@@ -7,6 +7,7 @@ local Clock = require('Clock')
 local Log = require('Log')
 local Stats = require('Stats')
 local GameMode = require('Objectives/GameMode')
+local Points = require('Objectives/Points')
 local Vehicles = require('Vehicles')
 local Driving = require('Movement/Driving')
 local Flying = require('Movement/Flying')
@@ -55,13 +56,44 @@ local lastSpawners = nil
 local isBotFn = nil
 
 local levelStart = 0.0 -- (Clock.now at the level load: the refusal log's "s into the level")
+local hqSpawnerCache = {} -- team -> { at, ids = { [tostring(uniqueId)] = true } } (hqSpawnerIds below)
+local HQ_SPAWNER_CACHE_S = 2.0
 
 function TankDeploys.Reset()
     spawners, scanTimer, refused, pauseUntil, pending, pendingAA, deployedAATanks, seenSpawners = {}, 0.0, {}, {}, {}, {}, {}, {}
     planeTypeCache = {}
+    hqSpawnerCache = {}
     lastSpawners = nil
     planeSlotsByTeam = { [1] = 0, [2] = 0 }
     levelStart = Clock.now
+end
+
+-- The vehicle spawners standing at the team's HQ bases. Bot vehicles deploy only from these (a flag spawner, held
+-- or not, is not an HQ). The mapping is the same capture point -> spawner link BotSpawner reads: live Points.IsBase
+-- on each ServerCapturePointEntity, then GetSpawner(team). Cached for HQ_SPAWNER_CACHE_S.
+local function hqSpawnerIds(teamId)
+    local cache = hqSpawnerCache[teamId]
+    if cache and Clock.now >= cache.at and Clock.now - cache.at <= HQ_SPAWNER_CACHE_S then
+        return cache.ids
+    end
+    local ids = {}
+    local iterator = EntityManager:GetIterator("ServerCapturePointEntity")
+    local entity = iterator:Next()
+    while entity do
+        local point = CapturePointEntity(entity)
+        if point then
+            local live = point.uniqueId ~= nil and Points.Get(point.uniqueId) or nil
+            if live and Points.IsBase(live) and live.team == teamId and live.controlled and live.enabled then
+                local spawner = point:GetSpawner(teamId)
+                if spawner and spawner.isValid ~= false and spawner.uniqueId ~= nil then
+                    ids[tostring(spawner.uniqueId)] = true
+                end
+            end
+        end
+        entity = iterator:Next()
+    end
+    hqSpawnerCache[teamId] = { at = Clock.now, ids = ids }
+    return ids
 end
 
 local function isPlane(typeName)
@@ -480,6 +512,25 @@ function collect(team, kind, playerId)
             end
         end
         options = inside
+    end
+    -- Ground vehicles deploy from the team's HQ only. Flag spawners can be enabled and inside the combat area (some
+    -- maps give defenders vehicles at objectives, or a captured flag keeps an attacker-owned spawner): never use them.
+    -- Planes keep their own airfield spawners (they may not be linked to an HQ capture point on every map).
+    if kind == "tank" then
+        local hqIds = hqSpawnerIds(team)
+        local atHq = {}
+        for _, option in ipairs(options) do
+            if hqIds[tostring(option.spawner.uniqueId)] then
+                table.insert(atHq, option)
+            else
+                table.insert(skipped, tostring(option.spawner.uniqueId) .. " not at HQ")
+                Stats.Add("tankSpawnersNotAtHq")
+                Log.Limited("tank spawner not hq", string.format("tank deploys: spawner %s at [%.0f, %.0f, %.0f] is not at team %d's HQ - skipped",
+                    tostring(option.spawner.uniqueId), option.at and option.at.x or 0, option.at and option.at.y or 0,
+                    option.at and option.at.z or 0, team))
+            end
+        end
+        options = atHq
     end
     return options, skipped
 end

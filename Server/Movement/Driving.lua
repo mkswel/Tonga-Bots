@@ -3150,18 +3150,23 @@ function Driving.Update(bot, transform, goal, deltaTime, alive)
     if d.phase ~= "driving" then
         own = nil
     end
-    local rushGoal = GameMode.IsRush() and goal ~= nil
+    -- A retreating crew keeps the fall-back goal: neither enemy-armour hunting nor the AA rear hold may replace it.
+    -- (The sector's order is the objective then, exactly like Rush's MCOM. Driving.drive still prefers the spot
+    -- inside the combat area while the hull is outside it.)
+    local o = bot.objective
+    local retreating = (o and (o.retreating or o.outside)) or (bot.bounds and bot.bounds.outside)
+    local orderedGoal = (GameMode.IsRush() and goal ~= nil) or retreating
     local sailingAmphib = d.watercraft and not d.ashore
     if own and own.armour and TankGun.IsAAGun(own.type) then
         d.huntId = nil
-        if not hasEnemyPlane(bot.player.teamId) then
+        if not retreating and not hasEnemyPlane(bot.player.teamId) then
             local fallback = d.startPosition and not Bounds.IsOutside(d.startPosition, bot.player.teamId) and d.startPosition or nil
             local hold = nearestFriendlyFlag(own.position, bot.player.teamId) or fallback
             if hold then
                 d.goal = hold
             end
         end
-    elseif own and own.armour and not sailingAmphib and not rushGoal and not (bot.tankGun and bot.tankGun.target) then
+    elseif own and own.armour and not sailingAmphib and not orderedGoal and not (bot.tankGun and bot.tankGun.target) then
         local hunt = nearestEnemyArmour(bot, d)
         if hunt then
             d.goal = hunt.position

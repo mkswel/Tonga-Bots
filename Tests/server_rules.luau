@@ -61,6 +61,7 @@ end
 local function boot()
     defaults()
     assets, groups, players, spawners = {}, {}, {}, {}
+    capturePoints, baseByKey, baseKeys = {}, {}, {}
     warnings, lastWarning, applied, calls, mode = 0, nil, 0, 0, ''
     modules = {
         Config = { LoadoutSlots = { 0, 1, 2, 5, 6 } }, Clock = { now = 100 },
@@ -69,6 +70,8 @@ local function boot()
         Behavior = { For = function() return { antitank = 0, vehicle = 0 } end, ProEnabled = yes },
         GameMode = { HasSectors = no }, Vehicles = { List = function() return {} end, Track = noop },
         Driving = { Walled = no, Adopt = noop }, Flying = { LostOnSpawn = no, Adopt = noop },
+        Points = { IsBase = function(point) return baseKeys[point.key] == true end,
+            Get = function(key) return baseByKey[key] end },
     }
     host = setmetatable({
         Settings = { Get = function(first, second, third)
@@ -93,7 +96,7 @@ local function boot()
         end },
         CustomGamesWeaponSettingsAsset = identity, CustomGamesWeaponSetting = identity, UnlockDependency = identity,
         SoldierWeaponUnlockAsset = identity, VeniceSoldierCustomizationAsset = identity,
-        VehicleSpawnerEntity = identity, SpawnEntity = identity,
+        VehicleSpawnerEntity = identity, SpawnEntity = identity, CapturePointEntity = identity,
         CustomizeSoldierData = function()
             local weapons = {}
             weapons.add = function(self, value) table.insert(self, value) end
@@ -104,9 +107,10 @@ local function boot()
         RayCastFlags = setmetatable({}, { __index = function() return 0 end }),
         Game = { GetGameMode = function() return mode end, IsOutsideCombatArea = no },
         PlayerManager = { GetPlayers = function() return players end },
-        EntityManager = { GetIterator = function()
+        EntityManager = { GetIterator = function(_, kind)
+            local list = kind == 'ServerCapturePointEntity' and capturePoints or spawners
             local i = 0
-            return { Next = function() i += 1 return spawners[i] end }
+            return { Next = function() i += 1 return list[i] end }
         end },
     }, { __index = getfenv() })
     host.require = function(path)
@@ -653,6 +657,9 @@ local function vehicleCase(kind, team, disableDuringWait)
     local spawner = { uniqueId = 1, isValid = true, offersVehicles = true, canGiveVehicle = true,
         vehicleReady = true, team = team, isEnabled = true, GetVehicleBundles = function() return { bundle } end }
     spawners = { spawner }
+    capturePoints = { { uniqueId = 99, isValid = true, GetSpawner = function() return spawner end } }
+    baseByKey = { [99] = { key = 99, team = team, controlled = true, enabled = true } }
+    baseKeys = { [99] = true }
     local deploys = host.require('TankDeploys')
     deploys.Reset()
     deploys.Update(6)
@@ -678,6 +685,49 @@ for _, kind in ipairs({ 'tank', 'plane' }) do
     end
 end
 print('PASS tanker and pilot inventory, both teams and rule changes during bundle loading')
+
+do
+    local gun = weapon('crew/gun', 6)
+    local bundle = 'vehicles/Vehicle_Tank_Test'
+    local function tankSpawner(uniqueId)
+        return { uniqueId = uniqueId, isValid = true, offersVehicles = true, canGiveVehicle = true,
+            vehicleReady = true, team = 1, isEnabled = true,
+            GetVehicleBundles = function() return { bundle } end }
+    end
+
+    -- Both an HQ spawner and a forward flag spawner are available: a bot ground vehicle may only use the HQ one.
+    local rules = boot()
+    kit('Gameplay/Kits/UKTanker', { [0] = { gun } })
+    local b = bot(1)
+    players = { b.player }
+    local hqSpawner, flagSpawner = tankSpawner(10), tankSpawner(11)
+    spawners = { hqSpawner, flagSpawner }
+    capturePoints = { { uniqueId = 99, isValid = true, GetSpawner = function() return hqSpawner end } }
+    baseByKey = { [99] = { key = 99, team = 1, controlled = true, enabled = true } }
+    baseKeys = { [99] = true }
+    local deploys = host.require('TankDeploys')
+    deploys.Reset()
+    deploys.Update(6)
+    check(deploys.Begin(b) and b.tankDeploy and b.tankDeploy.spawner == hqSpawner,
+        'ground vehicles deploy from the HQ spawner, not a flag spawner')
+    check(flagSpawner.reservedBy == nil, 'a flag vehicle spawner is never selected')
+
+    -- A team whose HQ spawner cannot be resolved has no vehicle deploy at all: never fall back to a flag spawner.
+    rules = boot()
+    kit('Gameplay/Kits/UKTanker', { [0] = { gun } })
+    local b2 = bot(1)
+    players = { b2.player }
+    local hq2, flag2 = tankSpawner(20), tankSpawner(21)
+    spawners = { hq2, flag2 }
+    capturePoints = {}
+    baseByKey, baseKeys = {}, {}
+    deploys = host.require('TankDeploys')
+    deploys.Reset()
+    deploys.Update(6)
+    check(not deploys.Begin(b2) and flag2.reservedBy == nil,
+        'no HQ spawner means no bot ground vehicle deploy, never a flag spawner')
+end
+print('PASS ground vehicles deploy from HQ spawners only')
 
 do
     local rules = boot()
