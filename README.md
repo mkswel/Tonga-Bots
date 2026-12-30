@@ -168,6 +168,7 @@ lists every bot decision. This is meant for developers, and the log gets very lo
 - **[dm_tomhe](https://github.com/DmTomHL)**: contributor (spawn and navigation fixes, cover search, tank and gun-post gunners).
 - **[fun-bots](https://github.com/Joe91/fun-bots)** (Venice Unleashed): the idea of server bots that play like real players.
 - **[TONGA](https://marne.io)**: the server platform the bots run on.
+- **[BFV人机整合包 Pro版](https://space.bilibili.com/435139199)**: thanks to its author **坤儿是萌新** (Bilibili UP主).
 
 ## AI use
 
