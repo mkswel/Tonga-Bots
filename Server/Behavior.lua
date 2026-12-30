@@ -143,5 +143,14 @@ function Behavior.For(team)
     return profiles[team] or profiles[0]
 end
 
+-- Pro gameplay additions are for ordinary modes only. Firestorm has its own
+-- melee-only action contract, so its modes must not arm, repair, smoke, flare,
+-- charge or force players onto recorded routes. Read the live mode so a map
+-- change takes effect without reloading the plugin.
+function Behavior.ProEnabled()
+    local mode = tostring(Game:GetGameMode() or "")
+    return mode ~= "DakarSquad0" and mode ~= "DakarDuo0" and mode ~= "DakarSolo0"
+end
+
 Behavior.Refresh()
 return Behavior

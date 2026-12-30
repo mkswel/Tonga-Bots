@@ -162,6 +162,8 @@ end
 local reservations = {} -- vehicle id .. ":" .. seat -> { bot, untilTime }: a passenger seat, held 10 s at a time by the
                         -- bot walking to it (one bot per seat)
 local abandoned = {}    -- vehicle id -> { at, position }: left stuck by its crew
+local lastHumanDriver = {} -- vehicle id -> Clock.now the last time a human sat in the driver seat
+local leftForPlayer = {} -- vehicle id -> true after a human leaves; bots stay out until the human drives again
 local postBarred = {}   -- gun post vehicle id -> Clock.now until which no bot takes it (refused, or idle)
 local man               -- (the gun post's gunner, defined with ride)
 local unloads = {}      -- watercraft id -> Clock.now its boat landed (its riders get out)
@@ -216,7 +218,7 @@ local STEEP_WHEELED_STEP = 1.50 -- m ground rise ahead for wheeled steep stall
 local SLOPE_PIVOT_MIN_THROTTLE = 0.38 -- min throttle for sharp tracked turn on >9 deg slope
 
 function Driving.Reset()
-    claims, reservations, abandoned, postBarred, unloads, laneClaims, steerAxes, steerAxesByType, halfLenCache = {}, {}, {}, {}, {}, {}, {}, {}, {}
+    claims, reservations, abandoned, lastHumanDriver, leftForPlayer, postBarred, unloads, laneClaims, steerAxes, steerAxesByType, halfLenCache = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
     enemyPlaneCache.at = -1e9
     enemyPlaneCache.byTeam[1] = false
     enemyPlaneCache.byTeam[2] = false
@@ -900,10 +902,21 @@ function Driving.Consider(bot, feet, goal)
     end
     for _, v in ipairs(Vehicles.List()) do
         local id = v.id
+        if leftForPlayer[id] then
+            if not Behavior.ProEnabled() then
+                leftForPlayer[id] = nil
+            elseif v.entity and v.entity.isValid then
+                local driverNow = v.entity:GetPlayerInEntry(0)
+                if driverNow and driverNow.onlineId ~= 0 then
+                    leftForPlayer[id] = nil
+                end
+            end
+        end
         local isWatercraft = watercraftType(v.type)
         local rideRange = (onShip and isWatercraft) and CLAIM_RANGE or RIDE_RANGE * reach
         local movingFast = isWatercraft and ((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2) >= 16.0
-        if drivableType(v.type) and id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers
+        if drivableType(v.type) and id ~= bot.avoidVehicleId and not leftForPlayer[id]
+            and v.entity.isValid and v.entity.acceptsPlayers
             and not movingFast and flat(feet, v.position) <= rideRange and not unloads[id]
             and not Bounds.IsOutside(v.position, team) -- (after the cheap range test: a native call per vehicle)
             and not (justLanded and isWatercraft)
@@ -1013,7 +1026,8 @@ function Driving.Consider(bot, feet, goal)
     if not bot.wantsVehicle and not justLanded and not Water.InWater(feet.x, feet.y, feet.z) then
         for _, v in ipairs(Vehicles.List()) do
             local movingFast = ((v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2) >= 4.0
-            if watercraftType(v.type) and v.id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers
+            if watercraftType(v.type) and v.id ~= bot.avoidVehicleId and not leftForPlayer[v.id]
+                and v.entity.isValid and v.entity.acceptsPlayers
                 and not wedged(v) and not unloads[v.id] and not movingFast
                 and not v.entity:GetPlayerInEntry(0) and not claims[seatKey(v.id, 0)]
                 and flat(feet, v.position) <= CLAIM_RANGE and not Bounds.IsOutside(v.position, team)
@@ -1046,7 +1060,8 @@ function Driving.Consider(bot, feet, goal)
             ashore = onLand(feet)
         end
         -- (CLAIM_RANGE + 15: an amphibian counts 15 m nearer below; the range test saves a native area check per vehicle.)
-        if drivableType(v.type) and id ~= bot.avoidVehicleId and v.entity.isValid and v.entity.acceptsPlayers and not wedged(v)
+        if drivableType(v.type) and id ~= bot.avoidVehicleId and not leftForPlayer[id]
+                and v.entity.isValid and v.entity.acceptsPlayers and not wedged(v)
             and flat(feet, v.position) <= CLAIM_RANGE * reach + 15 and not Bounds.IsOutside(v.position, team)
             and not unloads[id] and not (boat and ashore ~= false) and not (justLanded and watercraftType(v.type))
             and not (amphibiousType(v.type) and Driving.Walled(v.position)) then
@@ -2934,6 +2949,9 @@ local function ride(bot, deltaTime, alive)
     local v = Vehicles.Find(d.vehicleId)
     local valid = d.vehicle ~= nil and d.vehicle.isValid
     local driver = v and valid and d.vehicle:GetPlayerInEntry(0)
+    if Behavior.ProEnabled() and driver then
+        lastHumanDriver[d.vehicleId] = driver.onlineId ~= 0 and Clock.now or nil
+    end
     d.inTime += deltaTime
     -- A rider works its seat's gun if it has one (a halftrack's MG, a tank's top gun).
     -- (A plane's gunner seat: Flying's air gunner - enemy planes, not soldiers on foot.)
@@ -2973,7 +2991,12 @@ local function ride(bot, deltaTime, alive)
             d.driverless = 0.0
             local left = abandoned[d.vehicleId]
             local stuck = left ~= nil and Clock.now - left.at < 60
-            if not stuck and valid and bot.player:EnterVehicle(d.vehicle, 0) then
+            local humanLeft = Behavior.ProEnabled() and lastHumanDriver[d.vehicleId] ~= nil
+                and Clock.now - lastHumanDriver[d.vehicleId] < 10
+            if humanLeft then
+                leftForPlayer[d.vehicleId] = true
+            end
+            if not stuck and not humanLeft and valid and bot.player:EnterVehicle(d.vehicle, 0) then
                 Log.Limited("drive in", string.format("%s moved from seat %d to the driver seat of the %s", bot.name, d.seat, d.typeName))
                 d.seat, d.phase, d.repathTimer = 0, "driving", 0.0
                 d.progressMark, d.startPosition = v.position, v.position
@@ -2981,7 +3004,8 @@ local function ride(bot, deltaTime, alive)
                 Stats.Add("rideTookWheel")
                 return
             end
-            why = stuck and "the driver left it stuck" or "the driver got out and its seat was refused"
+            why = stuck and "the driver left it stuck" or humanLeft and "the player left it - out too"
+                or "the driver got out and its seat was refused"
         end
     end
     if why then

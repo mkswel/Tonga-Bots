@@ -50,6 +50,7 @@ local HALFTRACK_DIMS = { halfLen = 2.6, halfWid = 1.15 }
 
 local jobs = {} -- botId -> active repair job state
 local claims = {} -- vehicleId -> { botId, soldier, at }
+local requests = {} -- botId -> { vehicleId, entity, team, untilAt }: Pro player-tank priority requests
 local cooldowns = {} -- botId -> { vehicleId -> untilAt }
 local efforts = {} -- botId -> { vehicleId -> { soldier, weldWorkTime, drawWorkTime, chaseWorkTime, totalHealed, lastAt } }
 local effortVehicles = {} -- vehicleId -> true when any bot has a saved effort record for it
@@ -65,6 +66,7 @@ local damagedCacheAt = -1e9
 function RepairVehicles.Reset()
     jobs = {}
     claims = {}
+    requests = {}
     cooldowns = {}
     efforts = {}
     effortVehicles = {}
@@ -76,6 +78,101 @@ function RepairVehicles.Reset()
     damagedCacheSource = nil
     damagedCacheSourceLen = -1
     damagedCacheAt = -1e9
+end
+
+local function activeRequest(botId)
+    local request = requests[botId]
+    if not request then
+        return nil
+    end
+    if Clock.now >= request.untilAt or not request.entity or not request.entity.isValid then
+        requests[botId] = nil
+        return nil
+    end
+    return request
+end
+
+local function hasPriorityForVehicle(vehicleId)
+    for botId, request in pairs(requests) do
+        if Clock.now >= request.untilAt or not request.entity or not request.entity.isValid then
+            requests[botId] = nil
+        elseif request.vehicleId == vehicleId then
+            return true
+        end
+    end
+    return false
+end
+
+-- True while a bot has a live Pro player-tank request. Bot.Update uses this to skip combat, ammo and driving
+-- exactly like the original repair order, while still using this module's job/claim/Build.StepVehicle lifecycle.
+function RepairVehicles.HasPriority(bot)
+    return bot ~= nil and bot.player ~= nil and Behavior.ProEnabled() and activeRequest(bot.player.id) ~= nil
+end
+
+-- A request is assigned by RepairCall after it has selected an idle Support bot. It does not create a job yet;
+-- MovePriority will resolve the requested entity and reuse Build.StepVehicle on the unified repair path.
+function RepairVehicles.AssignRequest(bot, teamId, entity, duration)
+    if not Behavior.ProEnabled() or not bot or not bot.player or not bot.player.id then
+        return false
+    end
+    if bot.kitClass ~= "Support" or not entity or not entity.isValid or not entity.uniqueId then
+        return false
+    end
+    local botId = bot.player.id
+    if activeRequest(botId) or jobs[botId] then
+        return false
+    end
+    if bot.build and bot.build.kind ~= "vehicle" then
+        return false
+    end
+    local soldier = bot.player.soldier
+    if not soldier or not soldier.isAlive or bot.player.inVehicle then
+        return false
+    end
+    requests[botId] = { vehicleId = entity.uniqueId, entity = entity, team = teamId,
+        untilAt = Clock.now + (duration or 45.0) }
+    return true
+end
+
+-- Total repairers already assigned or working on one hull. Requests and ordinary jobs are de-duplicated by bot,
+-- so the caller can top up to at most three without creating a second independent repair queue.
+function RepairVehicles.CountRepairers(vehicleId)
+    local seen, count = {}, 0
+    for botId, request in pairs(requests) do
+        if Clock.now >= request.untilAt or not request.entity or not request.entity.isValid then
+            requests[botId] = nil
+        elseif request.vehicleId == vehicleId then
+            seen[botId] = true
+            count += 1
+        end
+    end
+    for botId, job in pairs(jobs) do
+        if job.vehicleId == vehicleId and not seen[botId] then
+            count += 1
+        end
+    end
+    return count
+end
+
+function RepairVehicles.CanAssign(bot)
+    if not bot or not bot.player or bot.kitClass ~= "Support" then
+        return false
+    end
+    local botId = bot.player.id
+    if activeRequest(botId) or jobs[botId] then
+        return false
+    end
+    if bot.build and bot.build.kind ~= "vehicle" then
+        return false
+    end
+    local soldier = bot.player.soldier
+    return soldier ~= nil and soldier.isAlive and not bot.player.inVehicle
+end
+
+-- Drops all pending Pro assignments (used when switching into Firestorm). Existing jobs release themselves on
+-- their next move tick because their request is gone.
+function RepairVehicles.ClearPlayerRequests()
+    requests = {}
 end
 
 local function flatDist(ax, az, bx, bz)
@@ -283,6 +380,7 @@ end
 
 local function releaseJob(bot, botId, vehicleId)
     jobs[botId] = nil
+    requests[botId] = nil
     local c = vehicleId and claims[vehicleId]
     if c and c.botId == botId then
         claims[vehicleId] = nil
@@ -440,7 +538,8 @@ local function pickCandidate(botId, team, feet)
         for i = 1, count do
             local v = damagedList[i]
             if v and v.crewTeam == team and v.entity and v.entity.isValid then
-                if not isOnCooldown(botId, v.id) and not claimTakenByOther(v.id, botId) then
+                if not isOnCooldown(botId, v.id) and not claimTakenByOther(v.id, botId)
+                    and not hasPriorityForVehicle(v.id) then
                     local vTransform = v.entity.transform
                     local vPos = vTransform and vTransform.trans or v.position
                     if vPos then
@@ -481,26 +580,67 @@ local function pickCandidate(botId, team, feet)
     end
 end
 
+-- The direct entity record for a requested player tank. Vehicles.List discovers entities every 6 s, but the
+-- damage event carries the entity immediately, so a Pro request must not wait for that scan.
+local function requestedVehicle(request, team)
+    local entity = request and request.entity
+    if not entity or not entity.isValid then
+        return nil
+    end
+    local known = Vehicles.Find(entity.uniqueId)
+    if known and known.entity == entity then
+        return known
+    end
+    local transform = entity.transform
+    local position = transform and transform.trans
+    if not position then
+        return nil
+    end
+    return {
+        id = entity.uniqueId,
+        entity = entity,
+        position = position,
+        forward = transform and transform.forward,
+        velocityX = 0.0,
+        velocityZ = 0.0,
+        crewTeam = team,
+        type = tostring(entity.controllableType or "?"),
+    }
+end
+
 -- Nothing to fight: if this Support bot has or finds a nearby damaged friendly vehicle, approach and repair it.
-function RepairVehicles.Move(bot, transform, deltaTime)
+local function move(bot, transform, deltaTime, priority)
     if bot.kitClass ~= "Support" or bot.buildTest then
         return false
     end
     local soldier = bot:Soldier()
     local botId = bot.player.id
     local feet = transform.trans
-    if not soldier or bot.player.inVehicle or isBotSwimming(bot, soldier) or busyWithObjective(bot, feet) then
+    local priorityRequest = priority and activeRequest(botId) or nil
+    if priority and (not Behavior.ProEnabled() or not priorityRequest) then
         local existing = jobs[botId]
         if existing then
             releaseJob(bot, botId, existing.vehicleId)
         end
         return false
     end
+    if not soldier or bot.player.inVehicle or isBotSwimming(bot, soldier)
+        or (not priority and busyWithObjective(bot, feet)) then
+        local existing = jobs[botId]
+        if existing or priority then
+            releaseJob(bot, botId, existing and existing.vehicleId
+                or (priorityRequest and priorityRequest.vehicleId))
+        end
+        return false
+    end
     if bot.build and bot.build.kind ~= "vehicle" then
+        if priority then
+            releaseJob(bot, botId, priorityRequest.vehicleId)
+        end
         return false
     end
     local o = bot.objective
-    local team = bot.player.teamId
+    local team = priority and priorityRequest and priorityRequest.team or bot.player.teamId
     local job = jobs[botId]
     local target = nil
     local dims = nil
@@ -511,11 +651,14 @@ function RepairVehicles.Move(bot, transform, deltaTime)
 
     if job then
         -- Expired or transferred claims invalidate the old job so a returning bot cannot double-count completion.
-        if job.soldier ~= soldier or not jobOwnsClaim(job.vehicleId, botId) then
+        -- Pro priority jobs are owned by their live request instead of the one-bot-per-hull normal claim.
+        if job.soldier ~= soldier
+            or (job.priority and (not priorityRequest or job.vehicleId ~= priorityRequest.vehicleId))
+            or (not job.priority and not jobOwnsClaim(job.vehicleId, botId)) then
             releaseJob(bot, botId, job.vehicleId)
             job = nil
         else
-            local v = Vehicles.Find(job.vehicleId)
+            local v = job.priority and requestedVehicle(priorityRequest, team) or Vehicles.Find(job.vehicleId)
             local validDims = v and v.entity and v.entity.isValid and v.crewTeam == team and vehicleDims(v) or nil
             if validDims then
                 local liveTeam = liveCrewTeam(v.entity, v.crewTeam)
@@ -535,7 +678,8 @@ function RepairVehicles.Move(bot, transform, deltaTime)
                     releaseJob(bot, botId, job.vehicleId)
                     clearVehicleEfforts(job.vehicleId)
                     job = nil
-                elseif liveTeam ~= team or not vPos or hp <= 0 or maxHp <= 0 or dist > ABANDON_RANGE * (1 + 0.6 * Behavior.For(team).engineer)
+                elseif liveTeam ~= team or not vPos or hp <= 0 or maxHp <= 0
+                    or (not job.priority and dist > ABANDON_RANGE * (1 + 0.6 * Behavior.For(team).engineer))
                     or speedSq > MAX_CHASE_SPEED * MAX_CHASE_SPEED
                     or Bounds.IsOutside(vPos, team) or Water.IsWaterAt(vPos.x, vPos.y, vPos.z) then
                     if job.loggedStart then
@@ -562,13 +706,32 @@ function RepairVehicles.Move(bot, transform, deltaTime)
     end
 
     if not job then
-        if Clock.now < (nextScanAt[botId] or 0) then
-            return false
-        end
-        nextScanAt[botId] = Clock.now + SCAN_INTERVAL
-        local picked, pickedDims, pickedPos, pickedFwd, hp, maxHp = pickCandidate(botId, team, feet)
-        if not picked then
-            return false
+        local picked, pickedDims, pickedPos, pickedFwd, hp, maxHp
+        local isPriority = false
+        if priority then
+            local direct = requestedVehicle(priorityRequest, team)
+            local directHp = direct and direct.entity.health or 0
+            local directMax = direct and direct.entity.maxHealth or 0
+            local directPos = direct and direct.entity.transform and direct.entity.transform.trans
+            if direct and directPos and directMax > 0 and directHp > 0
+                and directHp < directMax * REPAIR_STOP_FRAC and (directMax - directHp) >= MIN_DAMAGE_HP then
+                picked, pickedDims, pickedPos, pickedFwd, hp, maxHp = direct, vehicleDims(direct), directPos,
+                    direct.entity.transform.forward, directHp, directMax
+                isPriority = true
+            end
+            if not picked then
+                releaseJob(bot, botId, priorityRequest.vehicleId)
+                return false
+            end
+        else
+            if Clock.now < (nextScanAt[botId] or 0) then
+                return false
+            end
+            nextScanAt[botId] = Clock.now + SCAN_INTERVAL
+            picked, pickedDims, pickedPos, pickedFwd, hp, maxHp = pickCandidate(botId, team, feet)
+            if not picked then
+                return false
+            end
         end
         target = picked
         dims = pickedDims
@@ -593,14 +756,19 @@ function RepairVehicles.Move(bot, transform, deltaTime)
             lastActivity = "",
             hpStart = hp,
             loggedStart = false,
+            priority = isPriority,
         }
         jobs[botId] = job
-        touchClaim(picked.id, botId, soldier)
-        Stats.Add("supportVehRepairClaims")
+        if not isPriority then
+            touchClaim(picked.id, botId, soldier)
+            Stats.Add("supportVehRepairClaims")
+        end
         Log.Limited("support repair claim", string.format("repair: %s (team %d) -> %s (%.0f/%.0f hp, %.0f m away)",
             bot.name, team, tostring(picked.type), hp, maxHp, flatDist(feet.x, feet.z, livePos.x, livePos.z)))
     else
-        touchClaim(target.id, botId, soldier)
+        if not job.priority then
+            touchClaim(target.id, botId, soldier)
+        end
     end
 
     -- When already welding and live HP reached completion, let Build.StepVehicle record the final delta and finish.
@@ -776,6 +944,17 @@ function RepairVehicles.Move(bot, transform, deltaTime)
     end
     saveEffort(botId, job)
     return true
+end
+
+function RepairVehicles.Move(bot, transform, deltaTime)
+    return move(bot, transform, deltaTime, false)
+end
+
+function RepairVehicles.MovePriority(bot, transform, deltaTime)
+    if not RepairVehicles.HasPriority(bot) then
+        return false
+    end
+    return move(bot, transform, deltaTime, true)
 end
 
 return RepairVehicles

@@ -274,6 +274,16 @@ local function cachedFloorSpot(fc, center, spot, y, roofBadY)
     return surface
 end
 
+-- Pro fallback for a marker with no dry grounded navmesh sample (Al Marj's second sector): head for the marker's
+-- own XZ when it is not deep water. Only active outside Firestorm; Firestorm never uses flag goals.
+local function rawMarkerFallback(p)
+    if not Behavior.ProEnabled() then
+        return nil
+    end
+    local raw = vector.create(p.position.x, p.position.y, p.position.z)
+    return not Water.IsDeep(raw) and raw or nil
+end
+
 -- The walkable spot on a flag's own level. The flag's transform is its marker, 4-11 m up, so scan down in 1.5 m steps
 -- and take the first navmesh found (a bridge deck before the ground below). When a lower floor has been online-verified
 -- to capture (via Points.IsInside), ~35% of bots (or those arriving from below) split onto the lower floor to stop jams.
@@ -305,7 +315,7 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
                     badVersion = BadGoals.version, at = Clock.now }
                 return personal
             end
-            return nil
+            return rawMarkerFallback(p)
         end
     elseif fcSame and (Clock.now - fc.at) < FLOOR_CACHE_TTL then
         if fc.lowerY and fc.lowerY ~= fc.topY then
@@ -403,7 +413,7 @@ local function resolveGoal(p, offsetX, offsetZ, botId, feetY)
         floorCache[p.key] = { x = p.position.x, z = p.position.z, roofBadY = roofBadY, roofBadUntil = roofBadUntil,
             failed = true, badVersion = BadGoals.version, at = Clock.now }
     end
-    return nil
+    return rawMarkerFallback(p)
 end
 
 local function bankAtHeight(center, dx, dz, y, team, roofBadY, outerFirst)

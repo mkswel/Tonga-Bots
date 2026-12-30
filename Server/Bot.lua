@@ -25,6 +25,7 @@ local Build = require('Objectives/Build')
 local Water = require('Movement/Water')
 local Flying = require('Movement/Flying')
 local TankDeploys = require('TankDeploys')
+local RepairVehicles = require('Objectives/RepairVehicles')
 
 local Bot = {}
 
@@ -83,6 +84,7 @@ end
 
 -- Per-life state, reset whenever the bot gets a new soldier.
 function Bot:ResetLife()
+    RepairVehicles.Release(self)
     self.lifeTime = 0.0
     -- turn: a vehicle's steering (EIAYaw, Movement/Driving.lua), 0 on foot; pitch / roll: a plane's (Movement/Flying.lua).
     self.move = { forward = 0, strafe = 0, turn = 0, pitch = 0, roll = 0, sprint = false, jump = false, prone = false, parachute = false, crouch = false }
@@ -168,6 +170,7 @@ function Bot:OnKilled()
     local wasReleased = self.inputReleased == true
     local holdingFire = self:IsHoldingFire()
     Melee.Clear(self, true)
+    RepairVehicles.Release(self)
     self:ReleaseInput()
     local soldier = self:IsValid() and self.player.soldier or nil
     self.killedSoldier = soldier
@@ -337,6 +340,9 @@ function Bot:Update(deltaTime, soldier, alive)
     start = Perf.Start()
     local objectiveOrder = self.order.kind == "objective"
     local feet = transform.trans
+    -- A Pro player-tank repair request makes Support bots put the tank first, like the original Pro repair order.
+    -- RepairVehicles still owns the job, claim/request bookkeeping and Build.StepVehicle tool cycle.
+    local priorityRepair = RepairVehicles.HasPriority(self)
     -- Systems Combat.Update calls at fixed points of its own order.
     local owner = {
         -- A pouch / crate / own-pouch action, under way or new (UpdateGear): it has the bot for ~2 s.
@@ -389,7 +395,7 @@ function Bot:Update(deltaTime, soldier, alive)
     }
     -- A bot in a movement test (WindowTest) doesn't fight: it only walks its order.
     local mode, combatGoal, sprint = "order", nil, false
-    if not self.passive then
+    if not self.passive and not priorityRepair then
         mode, combatGoal, sprint = Combat.Update(self, deltaTime, soldier, transform, alive, goal, owner)
     else
         clearCombatInputState(self)
@@ -420,12 +426,15 @@ function Bot:Update(deltaTime, soldier, alive)
         branch = "combat navigate"
         Navigator.NavigateTo(self, transform, combatGoal, deltaTime, sprint, true)
         Stats.Add("movingTicks")
-    elseif objectiveOrder and not self.passive and (self.drive or self:TimedConsider(feet, goal))
+    elseif not self.passive and priorityRepair and RepairVehicles.MovePriority(self, transform, deltaTime) then
+        branch = "repair"
+        Stats.Add("movingTicks")
+    elseif objectiveOrder and not self.passive and not priorityRepair and (self.drive or self:TimedConsider(feet, goal))
         and Driving.Update(self, transform, goal, deltaTime) then
         -- Walking to a vehicle to drive or ride (Movement/Driving.lua).
         branch = "driving"
         Stats.Add("movingTicks")
-    elseif not self.passive and Supplies.SeekAmmo(self, soldier, transform, deltaTime) then
+    elseif not self.passive and not priorityRepair and Supplies.SeekAmmo(self, soldier, transform, deltaTime) then
         -- Low on ammo: to a supplier (Supplies.lua).
         branch = "seek ammo"
         Stats.Add("movingTicks")

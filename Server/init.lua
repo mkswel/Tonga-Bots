@@ -33,6 +33,8 @@ local Perception = require('Combat/Perception')
 local Melee = require('Combat/Melee')
 local DeathLog = require('DeathLog')
 local SquadLead = require('Objectives/SquadLead')
+local RouteRecorder = require('RouteRecorder')
+local RepairCall = require('RepairCall')
 
 -- Where bot crews' shells land (TONGA's Health:WorldDamage: damage to anything but a soldier, with its position).
 Events:Subscribe("Health:WorldDamage", TankGun.OnWorldDamage)
@@ -46,6 +48,8 @@ Events:Subscribe("Vehicle:Damage", ArmourHits.OnVehicleDamage)
 Events:Subscribe("Vehicle:Damage", Flying.OnVehicleDamage)
 -- Vehicle self-repair & smoke/quick-repair damage tracker.
 Events:Subscribe("Vehicle:Damage", VehicleRepair.OnVehicleDamage)
+-- Pro: a damaged human-driven ground tank seeds a Q candidate and may request support repair.
+Events:Subscribe("Vehicle:Damage", RepairCall.OnVehicleDamage)
 
 -- Counts bots' real bullet hits for TEST SUMMARY and tells a bot who shot it; the damage stays the game's own.
 Combat.InstallHooks(BotManager.GetBot)
@@ -74,6 +78,8 @@ Events:Subscribe("UpdateManager:Update", function(deltaTime, pass)
         PlaneRecorder.Update(deltaTime)
         Perf.Stop("vehicles", start)
         BotManager.OnEngineUpdate(deltaTime)
+        RouteRecorder.Update(deltaTime)
+        RepairCall.Update(deltaTime)
         TestRotation.Update(deltaTime)
         WindowTest.Update(deltaTime)
         VehicleTest.Update(deltaTime)
@@ -96,6 +102,8 @@ Events:Subscribe("Level:Loaded", function()
     Driving.Reset()
     VehicleTraps.Reset()
     VehicleRepair.Reset()
+    RouteRecorder.Reset()
+    RepairCall.Reset()
     TankDeploys.Reset()
     TankGun.Reset()
     ArmourHits.Reset()
@@ -151,6 +159,7 @@ Events:Subscribe("Player:LevelLoaded", function(player)
 end)
 
 Events:Subscribe("Player:Left", function(player)
+    RepairCall.OnPlayerLeft(player)
     BotManager.OnPlayerLeft(player)
 end)
 

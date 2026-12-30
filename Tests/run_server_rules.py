@@ -8,7 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MODULES = (
     "Shared/Config", "Server/ServerRules", "Server/Loadout", "Server/BotSpawner",
     "Server/TankDeploys", "Server/Combat/Melee", "Server/Combat/Weapon",
-    "Server/Combat/Combat", "Server/Combat/Aiming", "Server/Movement/BadGoals",
+    "Server/Combat/Combat", "Server/Combat/Aiming", "Server/Combat/Flares",
+    "Server/Movement/BadGoals",
 )
 
 

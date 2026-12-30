@@ -13,6 +13,7 @@ local BadGoals = require('BadGoals')
 local LocalNav = require('LocalNav')
 local Mcoms = require('../Objectives/Mcoms')
 local Config = require('../../Shared/Config')
+local Routes = require('Routes')
 local Perf = require('../Perf')
 
 local function flatDistance(a, b)
@@ -636,7 +637,7 @@ function Navigator.Reset(bot)
     nav.deadEndGoal = nil
     nav.stuck = false
     nav.doorExitWanted = false
-    nav.route, nav.routeWant = nil, nil
+    nav.route, nav.routeWant, nav.routeRandom = nil, nil, nil
     clearLevelState(nav)
 end
 
@@ -1355,12 +1356,19 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     steerToGoal(bot, transform, goal, steerGoal, deltaTime, allowSprint, NavMesh:IsAvailable(), moving)
 end
 
--- Timed for TEST PERF ("navigator", Steering included).
+-- Timed for TEST PERF ("navigator", Steering included). The Pro recorded-route advance runs before every navigation;
+-- outside Firestorm it may walk a recorded route toward the goal (Routes.RandomFollow).
 do
     local navigate = Navigator.NavigateTo
-    Navigator.NavigateTo = function(...)
+    Navigator.NavigateTo = function(bot, transform, goal, deltaTime, allowSprint, moving)
         local start = Perf.Start()
-        local a, b, c = navigate(...)
+        local following, joinPoint = Routes.RandomFollow(bot, transform, goal, deltaTime,
+            allowSprint == nil and true or allowSprint)
+        if following then
+            Perf.Stop("navigator", start)
+            return nil
+        end
+        local a, b, c = navigate(bot, transform, joinPoint or goal, deltaTime, allowSprint, moving)
         Perf.Stop("navigator", start)
         return a, b, c
     end

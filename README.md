@@ -12,6 +12,8 @@ full round with only a few friends, or alone.
 - Land on the beaches of Wake Island and Iwo Jima by boat, or swim ashore.
 - Join squads, real players' squads too. If you are in a squad, you are its leader and your bots follow you.
 - Leave to make room when a real player joins, and come back when they leave.
+- Outside Firestorm, Pro gameplay adds recon flares, medic attack smoke, aggressive chargers, player tank repair
+  calls, player-exit vehicle follow and curated Iwo Jima Breakthrough routes.
 
 ## Install
 
@@ -75,6 +77,8 @@ Type these in chat. Nobody else sees them.
 | `!bots reset RespawnDelay` | Puts a setting back. `!bots reset all` puts them all back |
 | `!bots add 5` | Adds 5 bots now. `!bots add 5 2` adds them to team 2 |
 | `!bots kickall` | Removes every bot until the next map |
+| `!bots repair` | Asks up to three nearby Support bots to repair your own damaged ground tank (also Q in your tank or chat `修车` / `修理`) |
+| `!bots route start <name>` | Starts recording your own walking route (admins; also `stop`, `list`, `delete`, `rename`, `reload`) |
 | `!bots help` | Lists the commands |
 
 At first, everyone can use every command. On a public server, open `Shared\Config.lua` in a text editor and put
@@ -96,6 +100,24 @@ The settings you might want to change, with `!bots set` or in `Shared\Config.lua
 
 Settings changed in chat are saved in `plugins\Tonga-Bots\data\settings.txt`, and they win over `Config.lua`.
 Delete that file, or use `!bots reset all`, to go back to `Config.lua`'s values.
+
+### Pro additions
+
+The Pro additions are active in ordinary modes only and are fully disabled in Firestorm modes
+(`DakarSolo0`, `DakarDuo0`, `DakarSquad0`):
+
+- Recon bots with a flare gun illuminate visible enemies; medics throw attack smoke while pushing objectives.
+- A share of bots charge visible enemies to close range before firing.
+- Support bots can be requested to repair the player's damaged ground tank with Q, `!bots repair`, or `修车` / `修理`.
+  A damage event can also automatically request up to three Support bots.
+- When a human leaves a ground vehicle, its bot crew gets out and does not take the wheel until the human drives again.
+- Curated routes ship in `Shared/CuratedRoutes.lua`; player-recorded routes remain runtime data in `data/routes.txt`.
+  Outside Firestorm, matching routes are preferred when a bot heads toward a far objective.
+- Pro's aim-error weakening is applied to all targets outside Firestorm. It composes with the launcher's
+  Marksmanship setting instead of replacing it.
+
+These additions do not add keys to `Shared/Config.lua`; the launcher's 20 behavior controls and existing settings
+remain unchanged. Q input is polled only while a player-owned damaged tank candidate exists.
 
 ### Server equipment rules
 
@@ -153,7 +175,8 @@ AI was used in making Tonga-Bots. Every change is tested on a real server before
 
 ## Offline equipment tests
 
-With Python 3 and the standalone Luau CLI installed, run `python Tests/run_server_rules.py <path-to-luau>`.
-Keep `luau-compile` beside `luau`. The runner compiles the plugin and tests the actual rules, loadout, infantry
-selection, native infantry deployment and vehicle crew deployment modules against a synthetic host.
+With Python 3 and the standalone Luau CLI installed, run `python Tests/run_server_rules.py <path-to-luau>` and
+`python Tests/run_pro_features.py <path-to-luau>`. Keep `luau-compile` beside `luau`. The runners compile the
+plugin and test the actual rules, loadout, infantry selection, native deployment, curated routes, Firestorm gates
+and conditional repair calls against synthetic hosts.
 See [Server equipment rules](docs/ServerEquipmentRules.md) for the integration and timing contract.

@@ -157,7 +157,7 @@ local function isAdmin(player)
 end
 
 local commands = {}
-local adminOnly = { set = true, reset = true, add = true, kickall = true, callin = true }
+local adminOnly = { set = true, reset = true, add = true, kickall = true, callin = true, route = true }
 
 function commands.report(player, args)
     Report.Save(player, args)
@@ -169,6 +169,45 @@ end
 
 function commands.callin(player, args)
     reply(player, Reinforcements.Command(player, args))
+end
+
+-- Pro route management. Require lazily so the launcher bridge/session tests that load Commands alone
+-- do not need the route runtime, and so Firestorm never initializes a recording.
+function commands.route(player, args)
+    if not Behavior.ProEnabled() then
+        reply(player, "火线风暴模式中不可管理训练路线")
+        return
+    end
+    local RouteRecorder = require('RouteRecorder')
+    local sub, rest = args:match("^(%S*)%s*(.-)%s*$")
+    sub = (sub or ""):lower()
+    if sub == "start" then
+        reply(player, RouteRecorder.Start(player, rest))
+    elseif sub == "stop" then
+        reply(player, RouteRecorder.Stop(player))
+    elseif sub == "list" then
+        reply(player, RouteRecorder.List())
+    elseif sub == "delete" then
+        local spec = tostring(Game:GetMapName() or "") .. "|" .. tostring(Game:GetGameMode() or "") .. "|" .. rest
+        reply(player, RouteRecorder.Delete(spec))
+    elseif sub == "rename" then
+        local oldName, newName = rest:match("^([^|]*)|(.*)$")
+        if not oldName then
+            reply(player, "用法: " .. PREFIX .. " route rename 旧名字|新名字")
+            return
+        end
+        local spec = tostring(Game:GetMapName() or "") .. "|" .. tostring(Game:GetGameMode() or "") .. "|" .. oldName .. "|" .. newName
+        reply(player, RouteRecorder.Rename(spec))
+    elseif sub == "reload" then
+        reply(player, RouteRecorder.Reload())
+    else
+        reply(player, PREFIX .. " route start <名字> | stop | list | delete <名字> | rename 旧名|新名 | reload")
+    end
+end
+
+function commands.repair(player)
+    local RepairCall = require('RepairCall')
+    reply(player, RepairCall.Call(player))
 end
 
 function commands.settings(player)
@@ -359,8 +398,10 @@ end
 
 function commands.help(player)
     reply(player, PREFIX .. " report <what happened> | perf | settings | behavior help")
+    reply(player, PREFIX .. " repair | 游戏内按 Q 呼叫修车")
     if isAdmin(player) then
         reply(player, PREFIX .. " set amount <count|auto> | set <setting> <value> | reset <setting|all> | add <count> [team] | kickall | callin [supply|smoke|arty|vehicle|v1]")
+        reply(player, PREFIX .. " route start <名字> | stop | list | delete <名字> | rename 旧名|新名 | reload")
     end
 end
 
@@ -379,6 +420,12 @@ function Commands.Install(botManager)
     Behavior.Refresh()
 
     Events:Subscribe("Player:Chat", function(player, channel, text)
+        local trimmed = (text or ""):match("^%s*(.-)%s*$")
+        if (trimmed == "修车" or trimmed == "修理") and Behavior.ProEnabled() then
+            local RepairCall = require('RepairCall')
+            reply(player, RepairCall.Call(player))
+            return false
+        end
         local command, word, args = text:match("^%s*(%S+)%s*(%S*)%s*(.-)%s*$")
         if not command or command:lower() ~= PREFIX then
             return nil

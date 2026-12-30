@@ -9,6 +9,7 @@ local Stats = require('../Stats')
 local Steering = require('../Movement/Steering')
 local Navigator = require('../Movement/Navigator')
 local Routes = require('../Movement/Routes')
+local RoutePoints = require('../Movement/RoutePoints')
 local Perception = require('../Combat/Perception')
 local Water = require('../Movement/Water')
 local Grenades = require('../Combat/Grenades')
@@ -47,18 +48,10 @@ local claims = {}
 local learnedReach = {}
 local floorChecked = {} -- objective key -> true: its "floor check" line is logged (once per objective)
 
--- Levels (part of the level path) whose objectives the navmesh can't reach, where recorded routes are used
--- (Movement/Routes.lua). Devastation's gallery MCOM is a navmesh island reached only over rubble.
-local ROUTE_LEVELS = { "MP_Devastation" }
-
 local function routesForLevel()
-    local level = tostring(Game:GetMapName())
-    for _, part in ipairs(ROUTE_LEVELS) do
-        if level:find(part, 1, true) then
-            return true
-        end
-    end
-    return false
+    -- Curated and upstream recorded routes for the current map/mode, outside Firestorm only. This keeps the
+    -- original Devastation fallback and lets other maps use route data, including Iwo Jima Breakthrough.
+    return Behavior.ProEnabled() and #RoutePoints.Level() > 0
 end
 -- Outer guard spots taken: { x, z, untilAt }, the newest 64.
 local outerSpots = {}

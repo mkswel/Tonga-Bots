@@ -17,6 +17,7 @@ local Aiming = require('Aiming')
 local Weapon = require('Weapon')
 local Firing = require('Firing')
 local Grenades = require('Grenades')
+local Flares = require('Flares')
 local AntiTank = require('AntiTank')
 local Melee = require('Melee')
 local TankGun = require('TankGun')
@@ -64,6 +65,14 @@ local DASH_MAX_SUPPRESSION = 0.25 -- no dash while being shot at this much
 local OBJECTIVE_WATCH_MIN = 1.0   -- s an objective attacker watches where it lost an enemy (also covers the 1.2 s burst)
 local OBJECTIVE_WATCH_SPAN = 0.5
 local OBJECTIVE_HEARD_MAX = 40.0  -- m: gunfire further than this doesn't stop an objective attacker
+-- Pro additions, active only outside Firestorm (Behavior.ProEnabled).
+local CHARGE_FIRE_RANGE = 12.0    -- m: within this an aggressive bot aims and shoots
+local CHARGE_MAX_RANGE = 55.0     -- m: only enemies within this are charged
+local CHARGE_SUPPRESSION = 0.6    -- charging stops at this much suppression
+local CHARGER_CHANCE = 0.3        -- share of bots that charge
+local MEDIC_SMOKE_MIN_RANGE = 12.0
+local MEDIC_SMOKE_MAX_RANGE = 40.0
+local MEDIC_SMOKE_CHANCE = 0.7
 
 local getBot = nil -- player -> Bot, set by Combat.InstallHooks
 
@@ -183,6 +192,8 @@ local function newState()
         rushPush = false,
         rushPushTarget = nil,
         rushPushObjective = nil,
+        charger = Behavior.ProEnabled() and math.random() < CHARGER_CHANCE,
+        smokeAttackTimer = 0.0,
     }
 end
 
@@ -225,6 +236,8 @@ function Combat.Reset(bot)
     combat.dashTimer, combat.dashCooldown = 0.0, 0.0
     combat.watchCap, combat.watchStartedAt, combat.prevLastSeenTimer = 0.0, -1e9, 0.0
     combat.rushPush, combat.rushPushTarget, combat.rushPushObjective = false, nil, nil
+    combat.charger = Behavior.ProEnabled() and math.random() < CHARGER_CHANCE
+    combat.smokeAttackTimer = 0.0
     combat.pendingHits = {} -- (the old soldier's)
     combat.humanHit = nil
     -- A new life isn't behind the old one's cover.
@@ -450,6 +463,21 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
         combat.closingIn = false
         combat.closingInEndedAt = Clock.now
         Log.Limited("back in range", string.format("%s back within the effective range (%.1f of %.1f m) - aiming again", bot.name, range, effectiveRange))
+    end
+
+    -- Pro: an aggressive bot charges a visible enemy to close range before opening fire. Firestorm and
+    -- melee-only rules never reach this path; the live policy check also clears a roll made before a mode switch.
+    if Behavior.ProEnabled() and combat.charger and combat.reactionTimer <= 0
+        and combat.suppression < CHARGE_SUPPRESSION and combat.proneHold <= 0 and not combat.lowAmmo
+        and (bot.steer.water.swimTime or 0) < 1.0 then
+        local dx, dz = target.position.x - me.feet.x, target.position.z - me.feet.z
+        local flatRange = math.sqrt(dx * dx + dz * dz)
+        if flatRange > CHARGE_FIRE_RANGE and flatRange <= CHARGE_MAX_RANGE
+            and not BadGoals.TargetUnreachable(bot, target.position) then
+            combat.burstShotsLeft = 0
+            Stats.Add("charges")
+            return "navigate", target.position, true
+        end
     end
 
     -- A dash toward the objective in progress: on until its time is up, the enemy is near, or it shoots at this bot.
@@ -692,6 +720,11 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
         clearZoom(combat)
         return "hold"
     end
+    -- A recon flare shot owns the view while it draws, aims and fires.
+    if Flares.Update(bot, soldier, me, alive, deltaTime) then
+        clearZoom(combat)
+        return "hold"
+    end
     -- Decay combat timers, consume damage hits, and refresh targeting first so interact holds (rush.hold),
     -- gear actions and AntiTank always see fresh enemy visibility, suppression and hits.
     combat.suppression = math.max(0, combat.suppression - 0.35 * deltaTime)
@@ -708,6 +741,22 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     combat.prevLastSeenTimer = combat.lastSeenTimer
     local visible = target ~= nil and combat.targetVisible == true
     checkHumanHit(bot, combat, alive, me, target, visible)
+    -- Pro medic attack smoke: only outside Firestorm/melee-only, and never changes the launcher behavior profile.
+    if Behavior.ProEnabled() then
+        combat.smokeAttackTimer = math.max(0.0, combat.smokeAttackTimer - deltaTime)
+    end
+    if Behavior.ProEnabled() and not bot.meleeOnly and visible and bot.kitClass == "Medic"
+        and combat.smokeAttackTimer <= 0 and objective ~= nil then
+        local p = target.position
+        local dx, dz = p.x - me.feet.x, p.z - me.feet.z
+        local d = math.sqrt(dx * dx + dz * dz)
+        if d >= MEDIC_SMOKE_MIN_RANGE and d <= MEDIC_SMOKE_MAX_RANGE and math.random() < MEDIC_SMOKE_CHANCE then
+            if Grenades.SmokeAt(bot, soldier, vector.create(p.x, p.y, p.z), "attacking the objective") then
+                combat.smokeAttackTimer = 20 + math.random() * 15
+                Stats.Add("attackSmokes")
+            end
+        end
+    end
     -- An active objective interact hold (isHoldingInteract: rush.hold, i.e. arming or defusing through Rush.lua; not
     -- Outpost's outpostHold) goes on before gear, anti-tank or revives (dropping interact restarts the timer).
     local commitChecked = false

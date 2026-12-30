@@ -2,6 +2,7 @@
 -- a small human aim error that drifts to each new draw, and a damped closed-loop turn on the body's real forward.
 
 local Perception = require('Perception')
+local Behavior = require('../Behavior')
 
 local Aiming = {}
 
@@ -13,10 +14,17 @@ Aiming.AIM_ERROR_SIGMA = 0.015 -- radians of per-scan aim error
 local SHOT_ERROR_SCALE = 0.45 -- scales DrawShotError so initial 3x spread aligns with AIM_ERROR_SIGMA
 local BURST_SPREAD_PER_SHOT = 0.14 -- per-round automatic burst growth
 local TWO_PI = 2 * math.pi
+local PRO_AIM_ERROR = 5.0 -- Pro aim-error multiplier; applies to every target outside Firestorm
 
 function Aiming.Wrap(angle)
     angle = math.fmod(angle, TWO_PI)
     return angle < 0 and angle + TWO_PI or angle
+end
+
+-- Pro's global aim-error weakening, composed with the launcher's Marksmanship
+-- profile instead of replacing it. Firestorm is melee-only and stays at 1x.
+function Aiming.ErrorScale()
+    return Behavior.ProEnabled() and PRO_AIM_ERROR or 1.0
 end
 
 -- A normal draw (Box-Muller).
@@ -127,7 +135,7 @@ function Aiming.DrawShotError(combat, automatic, distance, profile)
         * (combat.proneHold > 0 and 0.7 or combat.crouchHold > 0 and 0.85 or 1)
         * (1 + combat.suppression)
     local rangeSteady = 1 - 0.45 * math.clamp((distance - 30) / 40, 0, 1)
-    local scaled = sigma * SHOT_ERROR_SCALE * rangeSteady * profile.errorScale
+    local scaled = sigma * SHOT_ERROR_SCALE * rangeSteady * profile.errorScale * Aiming.ErrorScale()
     combat.aimErrorTargetYaw = Aiming.Normal(scaled)
     combat.aimErrorTargetPitch = Aiming.Normal(scaled)
     return scaled

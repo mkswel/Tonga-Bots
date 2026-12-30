@@ -65,7 +65,8 @@ local function boot()
     modules = {
         Config = { LoadoutSlots = { 0, 1, 2, 5, 6 } }, Clock = { now = 100 },
         Log = { Warn = function(message) warnings += 1 lastWarning = message end, Limited = noop, Notice = noop, Info = noop },
-        Stats = { Add = noop }, Perf = { Stop = noop }, Behavior = { For = function() return { antitank = 0, vehicle = 0 } end },
+        Stats = { Add = noop }, Perf = { Stop = noop },
+        Behavior = { For = function() return { antitank = 0, vehicle = 0 } end, ProEnabled = yes },
         GameMode = { HasSectors = no }, Vehicles = { List = function() return {} end, Track = noop },
         Driving = { Walled = no, Adopt = noop }, Flying = { LostOnSpawn = no, Adopt = noop },
     }
