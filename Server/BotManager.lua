@@ -59,6 +59,8 @@ end
 -- only when the room explicitly disables that stage. A missing or malformed
 -- file is the conservative path and never makes a Bot count early.
 local firestormPreRoundEnabled = false
+local firestormPolicyCheckAt = 0.0
+local firestormProbeAt = 0.0
 local function readFirestormPreRoundPolicy()
     if not isFirestormMode() or not File then
         return false
@@ -69,6 +71,86 @@ local function readFirestormPreRoundPolicy()
     end
     local mode, flag = raw:match('^TPV1 ([%w]+) ([01])%s*$')
     return mode == tostring(Game:GetGameMode()) and flag == '1'
+end
+
+local function safeField(object, name)
+    if object == nil then
+        return nil
+    end
+    local ok, value = pcall(function() return object[name] end)
+    return ok and value or nil
+end
+
+local function textValue(value)
+    if value == nil then
+        return "nil"
+    end
+    if type(value) == "boolean" then
+        return value and "1" or "0"
+    end
+    if type(value) == "number" then
+        return string.format("%.3f", value)
+    end
+    return tostring(value)
+end
+
+-- BFV builds the Dakar pre-round entity before the first soldier exists. Keep
+-- this probe read-only. It records only entity state and aggregate player
+-- counts, which makes it possible to distinguish a missing native entity from
+-- a roster that exists but is not considered ready by the game.
+local function probeFirestormPreRound(stage, force)
+    if not isFirestormMode() then
+        return
+    end
+    local now = os.clock()
+    if not force and now < firestormProbeAt then
+        return
+    end
+    firestormProbeAt = now + 1.0
+    local iterator
+    local raw
+    local iteratorOk = pcall(function()
+        iterator = EntityManager:GetIterator("ServerDakarPreRoundEntity")
+        raw = iterator and iterator:Next() or nil
+    end)
+    local entity = raw
+    if raw and type(ServerDakarPreRoundEntity) == "function" then
+        pcall(function() entity = ServerDakarPreRoundEntity(raw) end)
+    end
+    local data = safeField(entity, "data") or safeField(raw, "data")
+    if data and type(DakarPreRoundEntityData) == "function" then
+        pcall(function() data = DakarPreRoundEntityData(data) end)
+    end
+    local names = { "PreRoundActive", "IsPreRoundActive", "Ready", "ShouldSkipTimer",
+        "SkipTimerPlayerCount", "SkipTimerCountdown", "PreRoundPlayersOnServerToEndWarmup" }
+    local state = {}
+    for _, name in ipairs(names) do
+        local value = safeField(entity, name)
+        if value == nil then
+            value = safeField(data, name)
+        end
+        if value ~= nil then
+            state[name] = textValue(value)
+        end
+    end
+    local total, humans, bots = 0, 0, 0
+    for _, player in ipairs(PlayerManager:GetPlayers()) do
+        total += 1
+        if player.onlineId ~= 0 then
+            humans += 1
+        else
+            bots += 1
+        end
+    end
+    local fields = {}
+    for _, name in ipairs(names) do
+        if state[name] ~= nil then
+            table.insert(fields, name .. "=" .. state[name])
+        end
+    end
+    Log.Notice(string.format("Firestorm native pre-round probe: stage=%s, entity=%s, slots=%d, humans=%d, bots=%d, %s",
+        tostring(stage), iteratorOk and raw and "yes" or "no", total, humans, bots,
+        #fields > 0 and table.concat(fields, ", ") or "fields=unavailable"))
 end
 
 local function humanHasStartedDeploying()
@@ -553,6 +635,7 @@ local trimFirestormPlayers
 function BotManager.OnLevelLoaded()
     BotManager.SetRoundOver(false)
     firestormPreRoundEnabled = readFirestormPreRoundPolicy()
+    firestormPolicyCheckAt = os.clock() + 0.5
     if isFirestormMode() and trimFirestormPlayers then
         trimFirestormPlayers()
     end
@@ -585,6 +668,7 @@ function BotManager.OnLevelLoaded()
     AntiTank.Reset()
     levelStart = Clock.now
     summaryTimer = 0.0
+    probeFirestormPreRound("level-loaded", true)
     -- A level change clears every kit selection, so each bot picks a kit again; nothing a bot carried is kept, and the
     -- deploys are staggered as at the start.
     for index, bot in ipairs(bots) do
@@ -621,6 +705,7 @@ function BotManager.OnPlayerCreated(player)
             autoBotCount = math.min(FIRESTORM_PLAYER_LIMIT, Config.MaxBots)
             registerFirestormPreRoundSlots()
         end
+        probeFirestormPreRound("player-created", true)
     end
 end
 
@@ -733,6 +818,28 @@ registerFirestormPreRoundSlots = function()
             made, #PlayerManager:GetPlayers(), target))
     end
     return made
+end
+
+-- This hook runs on every UpdateManager pass, including the passes BFV still
+-- emits while the Firestorm hangar is waiting. The bot brain remains PreSim-only
+-- below, but roster registration must not depend on PreSim having started.
+function BotManager.OnPreRoundUpdate()
+    if not isFirestormMode() then
+        return
+    end
+    local now = os.clock()
+    if now >= firestormPolicyCheckAt then
+        firestormPreRoundEnabled = readFirestormPreRoundPolicy()
+        firestormPolicyCheckAt = now + 0.5
+    end
+    if firestormPreRoundEnabled and not autoBotsAdded then
+        local _, humans = allHumansByTeam()
+        if humans > 0 then
+            autoBotCount = math.min(FIRESTORM_PLAYER_LIMIT, Config.MaxBots)
+            registerFirestormPreRoundSlots()
+        end
+    end
+    probeFirestormPreRound("update", false)
 end
 
 function BotManager.QueueAdd(count, team)

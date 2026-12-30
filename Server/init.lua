@@ -59,6 +59,7 @@ require('Objectives/Outpost').Install(BotManager.GetBot)
 -- The brain runs at the start of each simulation tick (PreSim), where TONGA feeds bot input, so what a bot decides
 -- is used in that same tick.
 Events:Subscribe("UpdateManager:Update", function(deltaTime, pass)
+    BotManager.OnPreRoundUpdate(deltaTime, pass)
     if pass == UpdatePass.UpdatePass_PreSim then
         local total = Perf.Start()
         local start = Perf.Start()
