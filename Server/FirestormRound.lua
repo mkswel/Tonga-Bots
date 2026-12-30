@@ -1,9 +1,10 @@
 -- Server simulation only. State belongs to one map/round, never to a reusable player ID.
 local Round = {}
 local Resources = require('FirestormResources')
-local nextSearch
+local searchBudget, rotationBudget, upgradeBudget, roundAt
+local EXIT_START, EXIT_END, CHUTE_DELAY = 30, 120, 15
 local phase, locked, plans, zone, route, planes, stats
-local nextRead, nextReport, nextBoard, nextExit, nextSnap, flightAt, lastFlight
+local nextRead, nextReport, nextBoard, nextExit, flightAt, lastFlight
 local log, load, worst, lastZone, lastSignal, previousRoute, movingAt, flightVehicle
 local transports, nextTerrain, nextAirRay, hasGround, peaks, priority
 local function peak(key, start)
@@ -28,16 +29,38 @@ local function transition(to)
     log("Firestorm phase: " .. to)
 end
 
+-- Shared budgets are FIFO. A later bot cannot lose its turn every tick
+-- to earlier player IDs. Remove abandoned requests after a state change.
+local function budget(interval)
+    return { at=0, interval=interval, waiting={}, seen={} }
+end
+
+local function takeSlot(q, s, now)
+    local waiting, seen = q.waiting, q.seen
+    if not seen[s] then table.insert(waiting,s) end
+    seen[s] = now
+    if now < q.at then return false end
+    while waiting[1] and now-seen[waiting[1]] > 0.35 do
+        seen[table.remove(waiting,1)] = nil
+    end
+    if waiting[1] ~= s then return false end
+    table.remove(waiting,1)
+    seen[s] = nil
+    q.at = now + q.interval*(1+load)
+    return true
+end
+
 function Round.Reset(bots, notice, over)
     for _, bot in ipairs(bots) do bot.dakar = nil end
     phase, locked, plans, zone, route, planes = nil, false, {}, nil, nil, {}
-    nextRead, nextReport, nextBoard, nextExit, nextSnap = 0, 0, 0, 0, 0
+    nextRead, nextReport, nextBoard, nextExit = 0, 0, 0, 0
     log, load, worst, lastZone, lastSignal = notice, 0, 0, nil, nil
     flightAt, lastFlight, previousRoute, movingAt, flightVehicle = nil, nil, nil, nil, nil
     transports, nextTerrain, nextAirRay, hasGround, peaks = {}, 0, 0, false, {}
     Resources.Reset()
-    priority, nextSearch = nil, 0
-    stats = { assignments=0, visits=0, detours=0, boarded=0, refused=0, attempts=0, exits=0, jumps=0, drops=0, landed=0,
+    priority, roundAt = nil, nil
+    searchBudget, rotationBudget, upgradeBudget = budget(0.025), budget(0.02), budget(0.05)
+    stats = { shore=0, assignments=0, visits=0, detours=0, boarded=0, refused=0, attempts=0, exits=0, jumps=0, drops=0, landed=0,
         safe=0, blocked=0, sea=0, invalidArea=0, nativeExits=0, waterLandings=0, airLosses=0, missing=0, airRays=0, failedPath=0, offMesh=0, outside=0, wet=0,
         chutes=0, eliminated=0, snaps=0, misses=0, reads=0, stalled=0 }
     if notice then transition(over and "RoundOver" or "Loading") end
@@ -49,7 +72,7 @@ end
 
 local function lock(bots, now)
     if locked then return end
-    locked = true
+    locked, roundAt = true, now
     transition("Deployment")
     nextReport = now + 5
     stats.participants = #bots
@@ -58,7 +81,7 @@ local function lock(bots, now)
         local plan = plans[player.teamId]
         if not plan then
             local angle = math.random() * math.pi * 2
-            plan = { fraction = 0.26 + math.random() * 0.44, order = 0,
+            plan = { slot = math.random(), order = 0,
                 dx = math.cos(angle), dz = math.sin(angle) }
             plans[player.teamId] = plan
         end
@@ -198,6 +221,9 @@ end
 
 local function jumpDue(s, now, team, vehicle)
     if not flightAt then return false end
+    local elapsed = now - roundAt
+    -- Prime per-plane motion and coastal samples shortly before the window.
+    if elapsed < EXIT_START-3 or elapsed > EXIT_END then return false end
     local track
     if vehicle then
         local tf = vehicle.isValid and vehicle.transform
@@ -219,14 +245,17 @@ local function jumpDue(s, now, team, vehicle)
     if not s.inside then return false end
     s.entered = math.min(s.entered or track.inland, track.inland)
     local inland = track.inland - s.entered
-    -- A human leader may choose the first safe stretch. Even followers must
-    -- pass both land checks. No timeout can override the coastal checks.
+    -- The round clock starts when native warmup ends. Never let a leader,
+    -- an early stretch of land or a retry bypass either end of the window.
+    if elapsed < EXIT_START then return false end
     local measured = route and movingAt and now-movingAt <= 0.5
     if measured and (route.t < 0.12 or route.t > 0.88) then return false end
     if not plan.jump then
-        local due = measured and route.t >= plan.fraction
-            or not measured and inland >= 120 + (plan.fraction-0.26)*1200
-        local late = measured and route.t >= 0.76 or not measured and inland >= 760
+        -- The plane can disappear before 120 s. On unmeasured flights
+        -- distribute first attempts through 75 s and keep time for retries.
+        local slotEnd = measured and EXIT_END-2 or 75
+        local due = elapsed >= EXIT_START + plan.slot*(slotEnd-EXIT_START)
+        local late = elapsed >= slotEnd or (measured and route.t >= 0.76)
         if plan.leaderLeft or (inland >= 60 and (late or (not plan.leaderAboard and due))) then
             plan.jump = now
         end
@@ -303,7 +332,7 @@ function Round.Update(now, bots, vehicles, pressure)
 end
 
 local function board(bot, s, now, spawner, soldier)
-    if s.boards >= 4 or now < nextBoard or now < s.nextTry then return end
+    if now-roundAt > EXIT_END or s.boards >= 4 or now < nextBoard or now < s.nextTry then return end
     local chosen
     for _, plane in ipairs(planes) do
         if plane.vehicle.isValid and #plane.free > 0 then
@@ -327,6 +356,11 @@ local function board(bot, s, now, spawner, soldier)
     else
         stats.refused += 1
     end
+end
+
+local function recordExit(now)
+    stats.firstExit = stats.firstExit or now-roundAt
+    stats.lastExit = now-roundAt
 end
 
 local function falling(s, now)
@@ -368,6 +402,7 @@ function Round.Observe(bot, soldier, body, now, spawner, manDown)
                         s.requested = true
                     end
                     stats.exits += 1
+                    recordExit(now)
                 end
                 peak("exit", started)
             end
@@ -396,6 +431,7 @@ function Round.Observe(bot, soldier, body, now, spawner, manDown)
                 nextExit, s.nextTry, s.tries = now + 0.08*(1+load), now + 0.8, s.tries + 1
                 if spawner.DropFromFlight(bot, route) then
                     stats.drops += 1
+                    recordExit(now)
                     falling(s, now)
                 end
             end
@@ -448,12 +484,11 @@ function Round.Air(bot, tf, now, dt, steering, flags)
             s.state = "Parachuting"
             stats.chutes += 1
         end
-        -- The ordinary infantry fall helper raycasts every think at high
-        -- speed. Here every entrant started in flight and shares a ray budget.
-        -- Use the higher of the two land samples and allow extra clearance
-        -- at speed. An unobserved exit has no floor estimate, so open early.
-        local low = not s.floor or feet.y-s.floor < 110 + math.max(0,-speed)*2
-        if speed < -7 and elapsed >= 0.65 and (low or elapsed >= 5) and not s.pressed then
+        -- Count from observed seat departure, including automatic exits.
+        -- Do not toggle a canopy the game has already opened.
+        if s.state == "FreeFall" and speed < -7 and elapsed >= CHUTE_DELAY and not s.pressed then
+            stats.presses = (stats.presses or 0) + 1
+            stats.minDelay = math.min(stats.minDelay or elapsed, elapsed)
             s.pressed, s.pressUntil = now, now + 0.15
         elseif speed < -10 and s.pressed and s.state == "FreeFall" and not s.retried and now - s.pressed >= 0.85 then
             s.retried, s.pressUntil = true, now + 0.15
@@ -490,19 +525,22 @@ local function distance(p, c)
     return math.sqrt((p.x-c.x)^2 + (p.z-c.z)^2)
 end
 
--- One squad direction, biased toward the near side of the target. Remaining
--- in the interior is sufficient. Avoid oscillating around the moving edge.
+-- Aim well beyond the boundary. Each squad approaches a different interior sector.
 local function destination(s, feet, c, key)
     local plan = s.plan
     if plan.key ~= key then
         local d = math.max(1, distance(feet, c))
-        plan.ax = (feet.x-c.x)/d * 0.62 + plan.dx * 0.12
-        plan.az = (feet.z-c.z)/d * 0.62 + plan.dz * 0.12
+        plan.ax = (feet.x-c.x)/d * 0.48 + plan.dx * 0.12
+        plan.az = (feet.z-c.z)/d * 0.48 + plan.dz * 0.12
         plan.key = key
     end
     local offset = (s.offset - 0.18) * math.min(c.radius * 0.25, 18)
     return vector.create(c.x + plan.ax*c.radius - plan.dz*offset, feet.y,
         c.z + plan.az*c.radius + plan.dx*offset)
+end
+
+local function edgeBand(c)
+    return math.min(60, c.radius*0.09)
 end
 
 -- Keep ordinary wandering from undoing a completed rotation. Before shrink,
@@ -511,7 +549,7 @@ function Round.CanRoam(feet, goal, now)
     if not zone or now - zone.at > 2 then return true end
     local c = zone.current
     if zone.target and distance(feet, zone.target) <= zone.target.radius then c = zone.target end
-    return distance(goal, c) <= c.radius - math.min(8, c.radius * 0.08)
+    return distance(goal, c) <= c.radius - edgeBand(c)
 end
 
 -- Explore along a persistent heading when no resource is in range. New
@@ -522,6 +560,7 @@ local function abandon(s, now, reached)
         if reached then stats.visits += 1 end
     end
     s.site, s.search, s.searchAt, s.retry, s.seeking = nil, nil, now, 0, false
+    s.upgrade = nil
     s.resetNavigation = true
     s.heading = (s.heading or 0) + 1.35
 end
@@ -537,11 +576,16 @@ function Round.Search(bot, feet, now, water)
     elseif s.site and distance(feet, s.site.at) < 12 then
         abandon(s, now, true)
     end
+    local approaching = false
     if s.search then
         local left = distance(feet, s.search)
-        if left < 5 or not Round.CanRoam(feet, s.search, now) then
+        approaching = left < 14
+        if left < 4 or not Round.CanRoam(feet, s.search, now) then
             s.search, s.searchAt, s.retry = nil, now, 0
-        elseif failed > s.searchFailed or (now - s.checkedAt >= 4 and left >= s.leftToGoal-2) then
+        elseif (now - s.checkedAt >= 4 or (failed > s.searchFailed and now-s.checkedAt >= 1.5))
+            and left >= s.leftToGoal-2 then
+            -- A failed global path still permits forward movement via local
+            -- steering. Keep that movement until there is no real progress.
             stats.detours += 1
             s.resetNavigation = true
             s.search, s.searchAt, s.retry = nil, now, (s.retry or 0)+1
@@ -550,36 +594,47 @@ function Round.Search(bot, feet, now, water)
             s.checkedAt, s.leftToGoal, s.retry = now, left, 0
         end
     end
-    if now < (s.searchAt or 0) or now < nextSearch then return s.search end
-    -- A special destination cannot be upgraded. Keep following it.
-    if s.search and s.site and s.site.rank == 3 then return s.search end
-    nextSearch = now + 0.025*(1+load)
+    -- Rechecking nearby resources while already moving must never use a
+    -- projection slot needed by an idle runner. Keep the current waypoint
+    -- while waiting for a turn and prefetch the next leg before arrival.
+    if s.search and approaching and now < (s.lookAheadAt or 0) then return s.search end
+    if s.search and not approaching and not s.upgrade then
+        if now < (s.searchAt or 0) or (s.site and s.site.rank == 3)
+            or not takeSlot(upgradeBudget,s,now) then return s.search end
+        s.searchAt = now + 4 + bot.player.id%7*0.2
+        local site = Resources.Pick(s,feet,now,Round.CanRoam)
+        if not site or (s.site and site.rank <= s.site.rank) then return s.search end
+        s.upgrade = site
+    end
+    if not s.search and now < (s.searchAt or 0) then return nil end
+    if not takeSlot(searchBudget,s,now) then return s.search end
+    s.lookAheadAt = now+0.75
     s.searchAt = now + 0.3 + bot.player.id%7*0.04
     if not s.site or s.site.rank < 3 then
-        local site = Resources.Pick(s, feet, now, Round.CanRoam)
+        local site = s.upgrade
+        if not site or not Resources.Valid(site,now) or not Round.CanRoam(feet,site.at,now) then
+            site = Resources.Pick(s, feet, now, Round.CanRoam)
+        end
         if site and (not s.site or site.rank > s.site.rank) then
             s.site, s.search, s.retry, s.seeking = site, nil, 0, true
             s.resetNavigation = true
             stats.assignments += 1
         end
     end
-    if s.search then
-        s.searchAt = now + 3 + bot.player.id%7*0.2
-        return s.search
-    end
+    s.upgrade = nil
     local target = s.site and s.site.at
     local radius = 85
     if not target and zone and now-zone.at <= 2 then
         local c = zone.target or zone.current
         radius = math.clamp(c.radius*0.55, 4, 85)
-        if distance(feet,c) > c.radius * 0.65 then
+        if distance(feet,c) > c.radius * 0.65 and (s.retry or 0) == 0 then
             s.heading = math.atan2(c.z-feet.z,c.x-feet.x) + s.plan.dx*0.7
         end
     end
     local angle = target and math.atan2(target.z-feet.z,target.x-feet.x) or s.heading
     local retry = s.retry or 0
     angle += retry == 1 and 0.65 or retry == 2 and -0.65 or 0
-    local step = math.min(target and distance(feet,target) or radius, retry == 0 and 95 or 45)
+    local step = math.min(target and distance(feet,target) or radius, retry == 0 and 95 or (retry == 1 and 45 or 22))
     local probe = feet + vector.create(math.cos(angle)*step, 0, math.sin(angle)*step)
     if target and retry == 0 and distance(feet,target) <= step then probe = target end
     local goal
@@ -588,7 +643,8 @@ function Round.Search(bot, feet, now, water)
     else
         goal = feet + (probe-feet)*math.min(1, 18/math.max(1, step))
     end
-    if goal and distance(feet,goal) > 3 and Round.CanRoam(feet,goal,now)
+    if goal and distance(feet,goal) > 3 and distance(probe,goal) <= math.max(8,step*0.45)
+        and Round.CanRoam(feet,goal,now)
         and not Game:IsOutsideCombatArea(goal,bot.player.teamId) and not water.IsDeep(goal) then
         s.search, s.checkedAt, s.searchFailed = goal, now, failed
         s.leftToGoal, s.searchAt = distance(feet,goal), now+3+bot.player.id%7*0.2
@@ -600,89 +656,117 @@ function Round.Search(bot, feet, now, water)
         abandon(s, now, false)
         s.searchAt = now + 0.4
     end
-    return nil
+    return s.search
 end
 
--- Try progressively shorter left/right detours. Each attempt consumes one
--- shared slot, including failed projections. Never retry a whole fan per tick.
-local bends = { 0, 0.55, -0.55, 1.3, -1.3, 0 }
-local strides = { 100, 65, 65, 36, 36, 20 }
+-- Interior hand-off keeps the active route until Search acquires a new one.
+local function finishRotation(s, feet, now, failed)
+    if s.goal and distance(feet,s.goal) > 5 and Round.CanRoam(feet,s.goal,now) then
+        s.search, s.checkedAt, s.searchFailed = s.goal, now, failed
+        s.leftToGoal = distance(feet,s.goal)
+    else
+        s.resetNavigation = true
+    end
+    s.rotating, s.goal, s.searchAt = false, nil, now
+end
+
+-- A single projection per shared slot. If the inner shoreline is blocked,
+-- test short steps parallel to it instead of cycling through the same water.
+local angles = { 0, 0.5, -0.5, 0.98, -0.98, 0, 1.46, -1.46, 1.57, -1.57 }
+local strides = { 100, 65, 65, 36, 36, 20, 24, 24, 12, 12 }
 function Round.Goal(bot, feet, now, water)
     local s = bot.dakar
+    s.position = feet
     if not zone or now - zone.at > 2 then
-        s.rotating, s.goal, s.outside = false, nil, nil
+        s.rotating, s.goal, s.outside, s.edge = false, nil, nil, nil
         return nil
     end
     local c = zone.target or zone.current
-    local margin = math.min(18, c.radius*0.12)
-    local gap = distance(feet, c) - c.radius
-    s.outside = gap > 0
-    local urgent = distance(feet, zone.current) > zone.current.radius
-        or zone.stage >= 3 or (zone.left >= 0 and gap/4.5 + 12 >= zone.left)
-    if gap <= -margin or (not s.rotating and (gap <= 0 or not urgent)) then
-        if s.rotating then s.resetNavigation = true end
-        s.rotating, s.goal = false, nil
-        return nil
-    end
+    local gap = distance(feet,c) - c.radius
+    local depth = math.min(120, c.radius*0.20)
+    local currentGap = distance(feet,zone.current)-zone.current.radius
     local key = zone.index*2 + (zone.target and 1 or 0)
     local failed = bot.nav and bot.nav.failed or 0
+    s.outside = gap > 0
+    s.edge = gap <= 0 and gap > -edgeBand(c)
+    local urgent = currentGap > -edgeBand(zone.current) or zone.stage >= 3
+        or (zone.left >= 0 and gap/4.5 + 12 >= zone.left)
+    -- Enter at the outer band even for a bot that landed just inside.
+    -- A runner remains committed through the wider inner band.
+    if gap <= -depth or (not s.rotating and not s.edge and (gap <= 0 or not urgent)) then
+        if s.rotating then finishRotation(s,feet,now,failed) end
+        return nil
+    end
+
     local fresh = s.key ~= key or not s.rotating
     if fresh then
         s.key, s.nextPlan, s.goal, s.candidate = key, now, nil, 1
         s.rotating, s.previous, s.progressAt, s.gap = true, feet, now, gap
         s.resetNavigation = true
-        s.search, s.site, s.seeking, s.retry, s.searchAt = nil, nil, false, 0, now
+        s.search, s.site, s.seeking, s.retry, s.searchAt, s.upgrade = nil, nil, false, 0, now, nil
         bot.roamGoal = nil
-    elseif now - s.progressAt >= 5 then
-        if distance(feet, s.previous) < 3 or gap > s.gap - 2 then
-            stats.stalled += 1
-            s.resetNavigation = true
-            s.candidate = s.candidate % #bends + 1
-            s.goal, s.nextPlan = nil, now
-        else
-            s.candidate = 1
+    else
+        local elapsed = now-s.progressAt
+        if failed > (s.failed or 0) then stats.failedPath += 1 end
+        local blocked = failed > s.baseFailed and elapsed >= 1.5
+        if s.goal and (elapsed >= 5 or blocked) then
+            local moved = distance(feet, s.previous)
+            if moved < 3 or (gap > s.gap-2 and not s.alongShore) then
+                stats.stalled += 1
+                s.candidate = s.candidate % #angles + 1
+                s.goal, s.nextPlan, s.resetNavigation = nil, now, true
+            else
+                s.candidate = 1
+            end
+            s.previous, s.progressAt, s.gap, s.baseFailed = feet, now, gap, failed
         end
-        s.previous, s.progressAt, s.gap = feet, now, gap
-    elseif failed > (s.failed or 0) then
-        stats.failedPath += 1
-        s.candidate = s.candidate % #bends + 1
-        s.goal, s.nextPlan = nil, now
     end
+    if fresh then s.baseFailed = failed end
     s.failed = failed
-    if s.goal and distance(feet, s.goal) < math.min(6, margin) then
-        s.goal, s.nextPlan = nil, now
+    if s.goal and (distance(feet,s.goal) < math.min(6,depth*0.25)
+        or distance(s.goal,c) > c.radius + gap + 3) then
+        s.goal, s.nextPlan, s.candidate = nil, now, 1
     end
-    if now < s.nextPlan or now < nextSnap then return s.goal end
-    nextSnap = now + 0.02*(1 + load)
-    local dest = destination(s, feet, c, key)
-    local length = math.max(1, distance(feet, dest))
-    local bend = bends[s.candidate] * (bot.player.id%2 == 0 and -1 or 1)
+    if now < s.nextPlan and (not s.goal or distance(feet,s.goal)>14
+        or now < (s.prefetchAt or 0)) then return s.goal end
+    if not takeSlot(rotationBudget,s,now) then return s.goal end
+    s.prefetchAt = now + 0.75
+    local shore = s.candidate >= 7
+    local dest = shore and c or destination(s, feet, c, key)
+    local length = math.max(0.01,distance(feet,dest))
+    local angle = math.atan2(dest.z-feet.z,dest.x-feet.x)
+        + angles[s.candidate] * (bot.player.id%2 == 0 and -1 or 1)
     local step = math.min(length, strides[s.candidate])
-    local direction = dest-feet + vector.create(dest.z-feet.z, 0, feet.x-dest.x) * bend
-    local probe = feet + direction * (step / (length*math.sqrt(1 + bend*bend)))
     local mesh = NavMesh:IsAvailable()
-    local snap
+    if not mesh then step = math.min(18, step) end
+    local probe = feet + vector.create(math.cos(angle)*step,0,math.sin(angle)*step)
+    local snap = probe
     if mesh then
         stats.snaps += 1
         snap = NavMesh:Snap(probe)
-    else
-        -- Local steering still handles a short step when no mesh is loaded.
-        snap = feet + (probe-feet) * math.min(1, 18/math.max(1, step))
     end
-    if not snap then
+    if not snap or distance(probe,snap) > math.max(8,step*0.45) then
         stats.offMesh += 1
     elseif Game:IsOutsideCombatArea(snap, bot.player.teamId) then
         stats.outside += 1
     elseif water.IsDeep(snap) then
         stats.wet += 1
-    elseif distance(snap, c) < distance(feet, c) and distance(snap, feet) > 0.5 then
-        s.goal = snap
-        s.nextPlan = now + 4 + bot.player.id%7*0.2
-        return s.goal
+    else
+        local nextGap = distance(snap,c) - c.radius
+        local lateral = shore and nextGap <= gap+2 and (gap > 0 or nextGap <= 0)
+        if (nextGap < gap or lateral) and distance(snap,feet) > math.min(3,depth*0.1) then
+            if not s.goal then
+                s.previous, s.progressAt, s.gap, s.baseFailed = feet, now, gap, failed
+            end
+            s.goal, s.alongShore = snap, shore
+            s.nextPlan = now + 5.5 + bot.player.id%7*0.2
+            if shore then stats.shore += 1 end
+            return s.goal
+        end
     end
     if mesh then stats.misses += 1 end
-    s.candidate = s.candidate % #bends + 1
-    s.nextPlan = now + 0.25 + bot.player.id%11*0.025
+    s.candidate = s.candidate % #angles + 1
+    s.nextPlan = now + 0.2 + bot.player.id%11*0.02
     return s.goal
 end
 
@@ -692,6 +776,7 @@ function Round.Report(now, bots, elapsed)
     nextReport = now + 8
     local counts = { Waiting=0, OnPlane=0, FreeFall=0, Parachuting=0, Alive=0, Downed=0 }
     local rotating, outside, aircraft = 0, 0, 0
+    local edge, stopped, noGoal, exploring = 0, 0, 0, 0
     for id in pairs(transports) do if id ~= "route" then aircraft += 1 end end
     for _, bot in ipairs(bots) do
         local s = bot.dakar
@@ -699,6 +784,11 @@ function Round.Report(now, bots, elapsed)
         if s and s.state == "Alive" then
             if s.rotating then rotating += 1 end
             if s.outside then outside += 1 end
+            if s.edge then edge += 1 end
+            if s.search then exploring += 1 end
+            if not s.goal and not s.search then noGoal += 1 end
+            if s.position and s.lastReport and distance(s.position,s.lastReport) < 3 then stopped += 1 end
+            s.lastReport = s.position
         end
     end
     local mesh = NavMesh:IsAvailable()
@@ -709,6 +799,11 @@ function Round.Report(now, bots, elapsed)
     log(string.format("Firestorm jump: attempts=%d exits=%d native=%d drops=%d jumps=%d airborne=%d chute=%d landing=%d water=%d rays=%d",
         stats.attempts, stats.exits, stats.nativeExits, stats.drops, stats.jumps, counts.FreeFall + counts.Parachuting,
         stats.chutes, stats.landed, stats.waterLandings, stats.airRays))
+    if counts.OnPlane > 0 or counts.FreeFall + counts.Parachuting > 0 or not stats.reportedLanding then
+        log(string.format("Firestorm schedule: elapsed=%.2f firstExit=%.2f lastExit=%.2f presses=%d minDelay=%.2f",
+            now-roundAt, stats.firstExit or -1, stats.lastExit or -1, stats.presses or 0, stats.minDelay or -1))
+        stats.reportedLanding = stats.landed > 0
+    end
     log(string.format("Firestorm movement: stage=%d outside=%d rotating=%d alive=%d downed=%d eliminated=%d preLanding=%d missing=%d",
         zone and zone.stage or 0, outside, rotating, counts.Alive, counts.Downed, stats.eliminated, stats.airLosses, stats.missing))
     log(string.format("Firestorm navigation: mesh=%d layers=%d probes=%d misses=%d offMesh=%d area=%d wet=%d failedPath=%d stalled=%d",
@@ -717,6 +812,8 @@ function Round.Report(now, bots, elapsed)
         stats.reads, load, worst*1000, peaks.vehicles or 0, peaks.world or 0, peaks.discover or 0,
         peaks.snapshot or 0, peaks.bots or 0, peaks.terrain or 0, peaks.exit or 0))
     if hasGround then
+        log(string.format("Firestorm travel: edge=%d exploring=%d noGoal=%d under3m=%d shore=%d",
+            edge, exploring, noGoal, stopped, stats.shore))
         local active, special, errors = Resources.Count(now)
         log(string.format("Firestorm resources: sites=%d special=%d assignments=%d visits=%d detours=%d errors=%d scan=%.2fms",
             active, special, stats.assignments, stats.visits, stats.detours, errors, peaks.resources or 0))
