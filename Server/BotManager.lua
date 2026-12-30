@@ -38,14 +38,12 @@ end
 local BotManager = {}
 
 local FIRESTORM_PLAYER_LIMIT = 60
--- Firestorm evaluates these mode-specific minimum rosters while the hangar is
--- preparing. The slots must exist before Level:Loaded for the native counter
--- to see them. The full 60-player fill remains paced after the level loads.
-local FIRESTORM_PRE_ROUND_TARGETS = {
-    DakarSolo0 = 2,
-    DakarDuo0 = 4,
-    DakarSquad0 = 8,
-}
+-- Firestorm leaves the hangar after its server-side warmup roster reaches the
+-- same minimum in Solo, Duo, and Squad. The native field exposed by BFV is
+-- `PreRoundPlayersOnServerToEndWarmup`, and the shipped Dakar setting is 16.
+-- These slots must exist before Level:Loaded. The full 60-player fill remains
+-- paced after the level loads.
+local FIRESTORM_PRE_ROUND_PLAYERS_TO_END_WARMUP = 16
 
 local function isFirestormMode()
     local mode = tostring(Game:GetGameMode())
@@ -53,7 +51,7 @@ local function isFirestormMode()
 end
 
 local function firestormPreRoundTarget()
-    return FIRESTORM_PRE_ROUND_TARGETS[tostring(Game:GetGameMode())] or 0
+    return isFirestormMode() and FIRESTORM_PRE_ROUND_PLAYERS_TO_END_WARMUP or 0
 end
 
 -- The launcher publishes the room-owned switch before loading a map. Bot
@@ -731,7 +729,7 @@ registerFirestormPreRoundSlots = function()
     local made = BotManager.Add(needed, nil)
     if made > 0 then
         Log.Notice(string.format(
-            "Firestorm pre-round roster: registered %d Bot slot(s), %d/%d players before level load",
+            "Firestorm pre-round roster: registered %d Bot slot(s), %d/%d native warmup players before level load",
             made, #PlayerManager:GetPlayers(), target))
     end
     return made
