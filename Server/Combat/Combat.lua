@@ -392,6 +392,7 @@ local function fightMeleeOnly(bot, combat, soldier, me, target, deltaTime)
     local p = target.position
     local distanceSq = (p.x - me.feet.x) ^ 2 + (p.z - me.feet.z) ^ 2
     if target.inVehicle or target.onGunPost or distanceSq > MELEE_PURSUIT_RANGE ^ 2
+        or (bot.dakar and bot.dakar.seeking and distanceSq > 12^2)
         or Melee.IsRecovering(bot, target)
         or (bot.bounds and bot.bounds.outside) or bot.steer.water.swimming
         or Game:IsOutsideCombatArea(p, me.team) or BadGoals.TargetUnreachable(bot, p) then
@@ -1056,12 +1057,19 @@ local function onDamage(soldier, info, giverInfo)
     Log.Limited("bullet hit", string.format("%s hit %s for %.1f at %.1f m", tostring(giver.name), tostring(victimPlayer and victimPlayer.name), damage, distance))
 end
 
--- Installs the pass-through Soldier:Damage hook. findBot: player -> Bot or nil (BotManager.GetBot).
-function Combat.InstallHooks(findBot)
+-- The caller owns warmup state. All non-warmup hits retain normal damage handling.
+function Combat.InstallHooks(findBot, inHangar)
     getBot = findBot
     TankGun.Install(findBot)
-    -- No hook:Return / Pass: the engine's damage goes on unchanged (errors are logged by the hook runner).
     Hooks:Install("Soldier:Damage", 0, function(hook, soldier, info, giverInfo)
+        -- Cancel the attack before hit accounting or melee locks, including
+        -- human attackers. Leave world damage and scripted cleanup alone.
+        if inHangar and inHangar() and giverInfo and giverInfo.giver
+            and soldier and soldier.player and info and (info.damage or 0) > 0 then
+            info.damage = 0
+            hook:Return()
+            return
+        end
         onDamage(soldier, info, giverInfo)
     end)
 end

@@ -9,5 +9,11 @@ with tempfile.TemporaryDirectory() as temp:
     test = Path(temp) / "firestorm.luau"
     module = (root / "Server/FirestormRound.lua").read_text(encoding="utf-8-sig")
     suite = (root / "Tests/firestorm.luau").read_text(encoding="utf-8-sig")
-    test.write_text("local source = [====[" + module + "]====]\n" + suite, encoding="utf-8")
+    resources = (root / "Server/FirestormResources.lua").read_text(encoding="utf-8-sig")
+    test.write_text(
+        "local resources = [====[" + resources + "]====]\n"
+        + "local source = [====[" + module + "]====]\n"
+        + suite,
+        encoding="utf-8",
+    )
     sys.exit(subprocess.call([sys.argv[1] if len(sys.argv) > 1 else "luau", str(test)]))

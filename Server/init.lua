@@ -47,8 +47,9 @@ Events:Subscribe("Vehicle:Damage", Flying.OnVehicleDamage)
 -- Vehicle self-repair & smoke/quick-repair damage tracker.
 Events:Subscribe("Vehicle:Damage", VehicleRepair.OnVehicleDamage)
 
--- Counts bots' real bullet hits for TEST SUMMARY and tells a bot who shot it; the damage stays the game's own.
-Combat.InstallHooks(BotManager.GetBot)
+-- Track normal hits and suppress player attacks during Firestorm warmup.
+local Round = require("FirestormRound")
+Combat.InstallHooks(BotManager.GetBot, BotManager.InHangar)
 -- Supplies asks a teammate bot's own low-ammo state.
 Supplies.Install(BotManager.GetBot)
 -- Airborne leaves a loose bomb to a human attacker near it (who is one of ours).
@@ -62,7 +63,12 @@ Events:Subscribe("UpdateManager:Update", function(deltaTime, pass)
     if pass == UpdatePass.UpdatePass_PreSim then
         BotManager.OnPreRoundUpdate()
         local total = Perf.Start()
-        if BotManager.InHangar() then
+        if BotManager.InHangar() or BotManager.InTransit() then
+        if Round.NeedsPlanes() then
+            local started = os.clock()
+            Vehicles.Update(deltaTime)
+            Round.Measure("vehicles", started)
+        end
             BotManager.OnEngineUpdate(deltaTime)
             Perf.Stop("total", total)
             Perf.EndTick(deltaTime, #BotManager.GetBots())

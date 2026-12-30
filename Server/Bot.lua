@@ -260,49 +260,34 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     self.wantCrouch = false
 
     if hangar then
-        -- No path searches, vehicle plans, supply or firearm scans in the hangar.
-        -- The nearest body controls separation, only an enemy can be attacked.
+        -- No attack or takedown input can outlive warmup. Keep a little
+        -- space between bodies without targeting or chasing another player.
         local tf = soldier.worldTransform
-        if not self.passive and not self.player.inVehicle and tf and tf.trans
-            and not Melee.UpdateLock(self, self.combat, deltaTime) then
-            local nearest, target, distance = math.huge, nil, 144
+        if not self.passive and not self.player.inVehicle and tf and tf.trans then
+            Steering.EnsureView(self, tf)
             for _, other in ipairs(alive) do
-                if other.id ~= self.player.id and not other.inVehicle and other.position then
-                    local d = other.position - tf.trans
-                    if math.abs(d.y) <= Melee.MAX_DY then
-                        local sq = d.x * d.x + d.z * d.z
-                        nearest = math.min(nearest, sq)
-                        if sq < distance and other.team > 0 and other.team <= 64 and other.team ~= self.player.teamId then
-                            target, distance = other, sq
-                        end
-                    end
+                local delta = other.id ~= self.player.id and other.position and other.position - tf.trans
+                if delta and delta.x*delta.x + delta.y*delta.y + delta.z*delta.z < 1.44 then
+                    move.forward = -0.35
+                    move.strafe = self.player.id % 2 == 0 and 0.35 or -0.35
+                    break
                 end
-            end
-            if target then
-                local d = target.position - tf.trans
-                Steering.Face(self, tf, d.x, d.z, deltaTime)
-                local f = tf.forward
-                local yaw = math.atan2(f.x * d.z - f.z * d.x, f.x * d.x + f.z * d.z)
-                if distance > 3 and math.abs(yaw) < 1 then move.forward = 0.45 end
-                if distance <= Melee.RANGE ^ 2 then
-                    Melee.TryFirestormAttack(self, self.combat, action, soldier, target,
-                        { horizontal = math.sqrt(distance), yawError = yaw })
-                end
-            else
-                Steering.EnsureView(self, tf)
-            end
-            if nearest < 1.4 then
-                move.forward = -0.35
-                move.strafe = self.player.id % 2 == 0 and 0.35 or -0.35
             end
         end
-        Melee.ApplyInputLock(self, false)
         enforceFirestormMelee(action)
         self:ApplyInput()
         return
     end
 
-    -- In the build test (BuildTest.lua sets it): the test drives the bot.
+    if self.dakar and Round.Locked() and self.dakar.state ~= "Alive" then
+        local tf = soldier.worldTransform
+        if tf and tf.trans and Round.Air(self, tf, Clock.now, deltaTime, Steering, FALL_FLAGS) then
+            self:ApplyInput()
+            return
+        end
+        if not tf or not tf.trans then return end
+    end
+
     if self.buildTest then
         clearCombatInputState(self)
         self.buildTest.drive(self, soldier, soldier.worldTransform, deltaTime)
@@ -338,12 +323,6 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     -- In a vehicle (Movement/Driving.lua): a bot with no trip takes the vehicle over once listed, else gets out after 4 s.
     -- A paratroop plane (Airborne) is not a vehicle to drive or ride: the bot sits until it jumps.
     local formal = self.dakar and Round.Locked()
-    if formal and Round.Air(self, transform, Clock.now, deltaTime, Steering, FALL_FLAGS) then
-        clearCombatInputState(self)
-        Perf.Stop("driving", start)
-        self:ApplyInput()
-        return
-    end
     if not formal and self.player.inVehicle and Airborne.InPlane(self, transform) then
         clearCombatInputState(self)
         self:ApplyInput()
@@ -388,7 +367,20 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     self.steer.moveDecision = nil
     start = Perf.Start()
     local rotation = formal and Round.Goal(self, transform.trans, Clock.now, Water)
-    local goal = rotation or self:OrderGoal(transform, deltaTime)
+    local rotating = formal and self.dakar.rotating
+    local goal = rotation
+    if not rotating then
+        if formal and (self.order.kind == "objective" or self.order.kind == "roam") then
+            goal = Round.Search(self, transform.trans, Clock.now, Water)
+        else
+            if formal then self.dakar.seeking = false end
+            goal = self:OrderGoal(transform, deltaTime)
+        end
+    end
+    if formal and self.dakar.resetNavigation then
+        Navigator.Reset(self)
+        self.dakar.resetNavigation = nil
+    end
     Perf.Stop("orderGoal", start)
     start = Perf.Start()
     local objectiveOrder = self.order.kind == "objective" and not isFirestormMode()
@@ -445,7 +437,7 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     }
     -- A bot in a movement test (WindowTest) doesn't fight: it only walks its order.
     local mode, combatGoal, sprint = "order", nil, false
-    if rotation and not Melee.IsLocked(self) then
+    if rotating and not Melee.IsLocked(self) then
         clearCombatInputState(self)
     elseif not self.passive then
         mode, combatGoal, sprint = Combat.Update(self, deltaTime, soldier, transform, alive, goal, owner)
@@ -469,9 +461,9 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
             branch = "back into the combat area"
         end
         Stats.Add("movingTicks")
-    elseif rotation and not Melee.IsLocked(self) then
+    elseif rotating and not Melee.IsLocked(self) then
         branch = "Firestorm rotation"
-        Navigator.NavigateTo(self, transform, rotation, deltaTime, true)
+        if rotation then Navigator.NavigateTo(self, transform, rotation, deltaTime, true) end
         Stats.Add("movingTicks")
     elseif mode == "owned" then
         branch = combatGoal
@@ -487,7 +479,7 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
         -- Walking to a vehicle to drive or ride (Movement/Driving.lua).
         branch = "driving"
         Stats.Add("movingTicks")
-    elseif not self.passive and Supplies.SeekAmmo(self, soldier, transform, deltaTime) then
+    elseif not formal and not self.passive and Supplies.SeekAmmo(self, soldier, transform, deltaTime) then
         -- Low on ammo: to a supplier (Supplies.lua).
         branch = "seek ammo"
         Stats.Add("movingTicks")
@@ -501,7 +493,7 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
         end
         Perf.Stop("objectiveMove", objectiveStart) -- (TEST PERF: inside "movement"; its navigation also in "navigator")
     elseif goal then
-        branch = "order"
+        branch = formal and self.dakar.seeking and "Firestorm resource" or "order"
         Navigator.NavigateTo(self, transform, goal, deltaTime, true)
         Stats.Add("movingTicks")
     else

@@ -766,6 +766,10 @@ function BotManager.InHangar()
     return Firestorm.Warmup() and isFirestormMode()
 end
 
+function BotManager.InTransit()
+    return Round.InTransit()
+end
+
 function BotManager.OnPreRoundUpdate()
     if roundOver or not isFirestormMode() or Round.Locked() then
         return
@@ -1181,6 +1185,7 @@ function BotManager.OnEngineUpdate(deltaTime)
     local roundStart = dakar and os.clock()
     if dakar then Round.Update(Clock.now, bots, Vehicles, Governor.Load()) end
     local formal = dakar and Round.Locked()
+    local transit = formal and Round.InTransit()
     if formal then
         autoBotTimer = nil
         if #addQueue > 0 then table.clear(addQueue) end
@@ -1261,24 +1266,29 @@ function BotManager.OnEngineUpdate(deltaTime)
         fixSquadLeaders()
     end
     local even = tickIndex % stride == 0
+    local seatStride = formal and math.max(1, math.floor(Clock.TickRate()/6 + 0.5))
+    local airStride = formal and math.max(1, math.floor(Clock.TickRate()/10 + 0.5))
     -- Every living soldier, for all bots' perception, once per 30 Hz think; the objectives and director tick with it.
     local start = Perf.Start()
-    if even or not lastAlive then
+    local beforeSnapshot = formal and os.clock()
+    if transit then
+        lastAlive = nil
+    elseif even or not lastAlive then
         lastAlive = #bots > 0 and Perception.Snapshot() or {}
         if not hangar then
             LocalNav.UpdateAliveGrid(lastAlive)
             ShotTracer.Update()
         end
     end
-    local alive = lastAlive
-    if not hangar then
+    local alive = lastAlive or {}
+    if not hangar and not transit then
         Heat.Update(alive, deltaTime, bots)
         NavMapExport.Update()
     end
     Perf.Stop("snapshot", start)
     start = Perf.Start()
-    objectivesTime += hangar and 0 or deltaTime
-    if not hangar and even and #bots > 0 then
+    objectivesTime += (hangar or transit) and 0 or deltaTime
+    if not hangar and not transit and even and #bots > 0 then
         if not dakar then Objectives.BeginTick(bots, objectivesTime, alive) end
         Revive.Assign(bots, alive, objectivesTime)
         objectivesTime = 0.0
@@ -1286,30 +1296,37 @@ function BotManager.OnEngineUpdate(deltaTime)
     Perf.Stop("objectivesTick", start)
     -- Governor, distance part: under load, a bot more than 150 m from every human thinks only every 2nd / 3rd time.
     local farEvery = Governor.FarThinkEvery()
-    local humans = farEvery > 1 and humanPositions() or nil
+    local humans = not transit and farEvery > 1 and humanPositions() or nil
     if humans and #humans == 0 then
         humans = nil -- (only with humans on the server)
     end
+    if formal then Round.Measure("snapshot", beforeSnapshot) end
+    local beforeBots = formal and os.clock()
     local canSpawn = not dakar or (hangar and Firestorm.CanDeploy(Clock.now))
     for _, bot in ipairs(bots) do
         if formal and (not bot.dakar or bot.dakar.state == "Eliminated") then continue end
         bot.thinkTime = (bot.thinkTime or 0) + deltaTime
-        local slot = bot.player.id % stride
-        local thinks = (tickIndex + slot) % stride == 0
+        local state = formal and bot.dakar.state
+        local airborne = state == "FreeFall" or state == "Parachuting"
+        local inSeat = state == "Waiting" or state == "OnPlane"
+        local rate = airborne and airStride or inSeat and seatStride or stride
+        local thinks = (tickIndex + bot.player.id) % rate == 0
         start = Perf.Start()
         -- The soldier from this tick's snapshot (living or downed) when fresh, saving calls into the game; else ask it.
         local soldier, body, manDown = nil, nil, false
         if thinks then
-            local entry = even and Perception.Find(alive, bot.player.id) or nil
-            local down = even and not entry and Perception.Find(Perception.Downed(), bot.player.id) or nil
-            if entry then
+            local entry = even and not transit and Perception.Find(alive, bot.player.id) or nil
+            local down = even and not transit and not entry and Perception.Find(Perception.Downed(), bot.player.id) or nil
+            if inSeat and not bot.pendingLoadout and bot.player.inVehicle then
+                -- No soldier read, revives or infantry AI while seated.
+            elseif entry then
                 soldier, body = entry.soldier, entry.soldier
             elseif down then
                 body, manDown = down.soldier, true
             else
                 soldier, body = bot:Soldier(), bot.player.soldier
             end
-        elseif bot:IsHoldingFire() then
+        elseif not transit and bot:IsHoldingFire() then
             -- On skipped stride frames, only bots currently holding fire check whether they went down or died.
             local entry = even and Perception.Find(alive, bot.player.id) or nil
             local down = even and not entry and Perception.Find(Perception.Downed(), bot.player.id) or nil
@@ -1331,13 +1348,14 @@ function BotManager.OnEngineUpdate(deltaTime)
         end
         if formal and thinks and not deferPostKill then
             Round.Observe(bot, soldier, body, Clock.now, BotSpawner, manDown)
-            if not soldier or bot.dakar.state == "Eliminated" then
+            local current = bot.dakar.state
+            if current == "Waiting" or current == "OnPlane" or current == "Eliminated" or not soldier then
                 releaseIfNeeded(bot)
                 bot.thinkTime = 0
                 continue
             end
         end
-        if soldier and not deferPostKill and humans and farEvery > 1 then
+        if not airborne and soldier and not deferPostKill and humans and farEvery > 1 then
             bot.farTurn = (bot.farTurn or math.random(1, 7)) + 1 -- (each bot its own slot)
             if bot.farTurn % farEvery ~= 0 and farFromHumans(livePosition(bot.player, soldier), humans) then
                 Stats.Add("farThinksSkipped")
@@ -1345,7 +1363,7 @@ function BotManager.OnEngineUpdate(deltaTime)
             end
         end
         -- A calm bot (Bot:IsCalm) thinks every other time while it only walks its order (Config.CalmBotsHalfRate).
-        if Config.CalmBotsHalfRate and thinks and soldier and not deferPostKill and bot.calm then
+        if not airborne and Config.CalmBotsHalfRate and thinks and soldier and not deferPostKill and bot.calm then
             bot.calmTurn = (bot.calmTurn or 0) + 1
             if bot.calmTurn % 2 == 1 then
                 Stats.Add("calmThinksSkipped")
@@ -1369,7 +1387,7 @@ function BotManager.OnEngineUpdate(deltaTime)
             bot.downTime = 0.0
             bot.heldForReviver = false
             bot:Update(thinkDelta, soldier, alive, hangar)
-            bot.calm = bot:IsCalm()
+            bot.calm = not airborne and bot:IsCalm()
         elseif body then
             -- Downed: release held inputs once, then wait for a revive or give up.
             releaseIfNeeded(bot)
@@ -1457,6 +1475,7 @@ function BotManager.OnEngineUpdate(deltaTime)
             end
         end
     end
+    if formal then Round.Measure("bots", beforeBots) end
     local elapsed = os.clock() - tickStart
     Governor.Update(hangar and elapsed or elapsed - spawnWork, deltaTime)
     if formal then Round.Report(Clock.now, bots, elapsed) end

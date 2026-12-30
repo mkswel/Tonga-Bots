@@ -1153,7 +1153,8 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         nav.onStairs = false
         bot.steer.onStairs = false
         -- The feet can enter deep water between swim samples. A pending path must still steer at the destination.
-        local waiting = nav.request ~= 0 and nav.waitTimer < 1.5 and goalDistance > 8
+        local waitLimit = bot.dakar and (bot.dakar.rotating or bot.dakar.search) and 0.25 or 1.5
+        local waiting = nav.request ~= 0 and nav.waitTimer < waitLimit and goalDistance > 8
         local wetMove = bot.steer.water and (bot.steer.water.swimming or bot.steer.water.crossing
             or (waiting and Water.InWater(feet.x, feet.y, feet.z)))
         -- Walking straight at a near goal with no path yet: take a window on the straight line, once per goal.
