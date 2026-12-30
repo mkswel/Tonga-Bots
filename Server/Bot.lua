@@ -23,6 +23,10 @@ local Mcoms = require('Objectives/Mcoms')
 local Airborne = require('Objectives/Airborne')
 local Build = require('Objectives/Build')
 local Water = require('Movement/Water')
+local Round = require('FirestormRound')
+local FALL_FLAGS = bit32.bor(RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll, RayCastFlags.DontCheckCharacter,
+    RayCastFlags.DontCheckPhantoms)
+
 local Flying = require('Movement/Flying')
 local TankDeploys = require('TankDeploys')
 
@@ -333,7 +337,14 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     end
     -- In a vehicle (Movement/Driving.lua): a bot with no trip takes the vehicle over once listed, else gets out after 4 s.
     -- A paratroop plane (Airborne) is not a vehicle to drive or ride: the bot sits until it jumps.
-    if self.player.inVehicle and Airborne.InPlane(self, transform) then
+    local formal = self.dakar and Round.Locked()
+    if formal and Round.Air(self, transform, Clock.now, deltaTime, Steering, FALL_FLAGS) then
+        clearCombatInputState(self)
+        Perf.Stop("driving", start)
+        self:ApplyInput()
+        return
+    end
+    if not formal and self.player.inVehicle and Airborne.InPlane(self, transform) then
         clearCombatInputState(self)
         self:ApplyInput()
         return
@@ -376,7 +387,8 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     end
     self.steer.moveDecision = nil
     start = Perf.Start()
-    local goal = self:OrderGoal(transform, deltaTime)
+    local rotation = formal and Round.Goal(self, transform.trans, Clock.now, Water)
+    local goal = rotation or self:OrderGoal(transform, deltaTime)
     Perf.Stop("orderGoal", start)
     start = Perf.Start()
     local objectiveOrder = self.order.kind == "objective" and not isFirestormMode()
@@ -433,7 +445,9 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     }
     -- A bot in a movement test (WindowTest) doesn't fight: it only walks its order.
     local mode, combatGoal, sprint = "order", nil, false
-    if not self.passive then
+    if rotation and not Melee.IsLocked(self) then
+        clearCombatInputState(self)
+    elseif not self.passive then
         mode, combatGoal, sprint = Combat.Update(self, deltaTime, soldier, transform, alive, goal, owner)
     else
         clearCombatInputState(self)
@@ -454,6 +468,10 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
             Perf.Stop("bounds", boundsStart)
             branch = "back into the combat area"
         end
+        Stats.Add("movingTicks")
+    elseif rotation and not Melee.IsLocked(self) then
+        branch = "Firestorm rotation"
+        Navigator.NavigateTo(self, transform, rotation, deltaTime, true)
         Stats.Add("movingTicks")
     elseif mode == "owned" then
         branch = combatGoal
@@ -682,8 +700,6 @@ end
 --  - parachute: falling faster than 5 m/s for 0.6 s with no ground within 12 m - the key held 0.15 s, and once more
 --    0.6 s later if still falling faster than 9 m/s;
 --  - landing roll: 0.7 s into a fall at more than 9 m/s with ground within 3 m - the crouch key (not prone).
-local FALL_FLAGS = bit32.bor(RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll, RayCastFlags.DontCheckCharacter,
-    RayCastFlags.DontCheckPhantoms)
 function Bot:UpdateFall(transform, deltaTime)
     local fall = self.fall
     if not fall then

@@ -85,7 +85,9 @@ add and remove bots. Everyone can still send reports.
 
 Solo gives each player an independent team. Duo and Squad allow up to two and four players per team. The server keeps human parties together within those limits, fills available squad seats with bots and uses separate native teams for opposing squads. The room's friendly fire setting still applies to squadmates.
 
-The plugin fills up to 60 player slots independently of soldier deployment. Once a human enters the hangar, bots wait 1.5 seconds and deploy at most three times per second. Hangar movement and melee run at about 6 Hz. Regular AI resumes when the native warmup ends. Late arrivals can trigger the map's shorter countdown.
+The plugin fills up to 60 player slots independently of soldier deployment. Once a human enters the hangar, bots wait 1.5 seconds and deploy at most three times per second. Hangar movement and melee run at about 6 Hz. After native warmup the roster locks. Eliminated bots stay out until the next round. Downed squad members can still be revived. Late arrivals can trigger the map's shorter countdown.
+
+The server uses the compatible Tonga-Pilot runtime's live transport and fire circle data. Squads share a random jump time and follow a human leader who jumps from the plane. If seats are unavailable, a bot without a soldier can drop below a moving transport after a clearance check. Only hangar spawns can fall back to a human position. Bots outside the announced circle can move early and prioritize sprinting to safety during shrink. Firestorm combat remains melee-only.
 
 The compatible Tonga-Pilot runtime counts Bots toward the native warmup target only when the host selects **Disable pre-round** in Solo, Duo or Squad. The server log reports the native player count, target, enrolled Bots and countdown state under `Firestorm native warmup`.
 

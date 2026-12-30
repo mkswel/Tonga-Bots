@@ -1,0 +1,5 @@
+{
+    "protocol": "TPBP",
+    "version": "1.0",
+    "capabilities": ["server-rules", "bot-management", "behavior-control"]
+}

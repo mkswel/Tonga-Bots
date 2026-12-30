@@ -222,19 +222,6 @@ local function isFirestormMode()
     return mode == "DakarSquad0" or mode == "DakarDuo0" or mode == "DakarSolo0"
 end
 
-local function firestormDeploymentReady()
-    if not isFirestormMode() then
-        return false
-    end
-    for _, candidate in ipairs(PlayerManager:GetPlayers()) do
-        if candidate.onlineId ~= 0 and (candidate.isSpawnAllowed
-            or (candidate.soldier and candidate.soldier.isAlive)) then
-            return true
-        end
-    end
-    return false
-end
-
 local function firestormPlayerTransform(player)
     if not isFirestormMode() then
         return nil
@@ -268,11 +255,6 @@ local function firestormPlayerTransform(player)
     }
 end
 
-function BotSpawner.FirestormDeploymentReady()
-    return firestormDeploymentReady()
-end
-
--- What a spawn spot's rays stop on (Steering's obstacle flags): the world, not soldiers.
 local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
 -- A hit in the last few percent of a ray counts as none (segment tests 0.97, headroom probes 0.98).
@@ -1354,19 +1336,7 @@ local function spawnTransform(bot, hangar)
         Stats.Add("nativeSpawnRefused")
         Log.Limited("native refused", string.format("%s: no team spawn point took the spawn (%d point(s), last result %d)",
             bot.name, #points, result))
-        if isFirestormMode() then
-            local transform = firestormPlayerTransform(player)
-            if transform then
-                return transform, "beside a living Firestorm player", false, nil, personalTargets
-            end
-        end
         return nil
-    end
-    if isFirestormMode() then
-        local transform = firestormPlayerTransform(player)
-        if transform then
-            return transform, "beside a living Firestorm player", false, nil, personalTargets
-        end
     end
     Log.Limited("no spawn spots team " .. teamId, string.format("team %d: no usable spawn spot among %d capture point(s): %s", teamId,
         #why, #why > 0 and table.concat(why, "; ") or "none found"))
@@ -1453,6 +1423,7 @@ function BotSpawner.Spawn(bot, hangar)
 end
 
 function BotSpawner.SpawnSteps(bot, hangar)
+    if isFirestormMode() and not hangar then return false end
     local mark = os.clock()
     -- A class every deploy, so the mix follows the team as bots die.
     local kitOk = BotSpawner.SelectKit(bot)
@@ -1522,6 +1493,35 @@ function BotSpawner.SpawnSteps(bot, hangar)
     Stats.Add("spawnClass_team" .. bot.player.teamId .. "_" .. tostring(bot.kitClass))
     Log.Limited("spawned", string.format("%s spawned on team %d at %s [%.1f, %.1f, %.1f] as %s with [%s]", bot.name,
         bot.player.teamId, where, at.x, at.y, at.z, tostring(bot.kit.KitId), plan.summary))
+    return true
+end
+
+function BotSpawner.FinishBoarding(bot, soldier)
+    Loadout.Apply(bot, soldier, bot.pendingLoadout)
+    bot.pendingLoadout = nil
+end
+
+-- Some Dakar transports expose their live transform without a boardable
+-- passenger entity. Release a waiting participant at the aircraft only.
+function BotSpawner.DropFromFlight(bot, route)
+    local player = bot.player
+    if not isFirestormMode() or not bot.dakar or bot.dakar.state ~= "Waiting"
+        or player.soldier or player.inVehicle or route.t <= 0 or route.t >= 1 then return false end
+    -- Consecutive releases can share one world sample.
+    local lateral = ((player.id % 7) - 3) * 1.5
+    local at = vector.create(route.x + route.dz*lateral, route.y - 6, route.z - route.dx*lateral)
+    if RaycastManager:RaycastHits(OBSTACLE_FLAGS, at, at - vector.create(0, 65, 0), 0.98) ~= false
+        or not BotSpawner.SelectKit(bot) then return false end
+    local transform = {
+        trans = at, up = vector.create(0, 1, 0),
+        forward = vector.create(route.dx, 0, route.dz), right = vector.create(route.dz, 0, -route.dx),
+    }
+    local soldier = player:CreateSoldier(nil, transform)
+    if not soldier or not player:SpawnSoldierAt(soldier, transform, CharacterPoseType.CharacterPoseType_Stand) then
+        return false
+    end
+    BotSpawner.FinishBoarding(bot, soldier)
+    bot:ResetLife()
     return true
 end
 

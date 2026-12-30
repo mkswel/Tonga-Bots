@@ -18,6 +18,8 @@ local Revive = require('Revive')
 local Perf = require('Perf')
 local Governor = require('Governor')
 local Firestorm = require('Firestorm')
+local Round = require('FirestormRound')
+local Vehicles = require('Vehicles')
 local Heat = require('Heat')
 local NavMapExport = require('NavMapExport')
 local PlaneRecorder = require('PlaneRecorder')
@@ -66,11 +68,14 @@ end
 -- Tonga's CreatePlayer only creates a server slot. The server method
 -- reconciles those slots with Dakar's own roster, including manual Bots,
 -- and returns the actual result of BFV's countdown evaluation.
-local function syncFirestormPreRound()
+local function syncFirestormPreRound(playersInRoom)
     local ok, status, players, enrolled, target, started, skip, threshold, seconds, remaining, skipped = pcall(function()
         return PlayerManager:SyncFirestormPreRound(firestormPreRoundEnabled and 1 or 0)
     end)
-    Firestorm.SetWarmup(ok and (status == 1 or status == 2 or status == -2))
+    if ok and (status == 0 or status == 1 or status == 2 or status == -2) then
+        Firestorm.SetWarmup(status ~= 0)
+        Round.Warmup(status ~= 0, playersInRoom, Clock.now)
+    end
     local message
     if not ok then
         message = "runtime method unavailable"
@@ -437,6 +442,7 @@ end
 -- Adds count bots, filling squads up to Config.SquadSize, and spawns them: all on teamId, or with teamId nil each on
 -- the team with fewer players. Returns how many were made and how many went to team 1 and team 2.
 function BotManager.Add(count, teamId)
+    if isFirestormMode() and (roundOver or Round.Locked()) then return 0, 0, 0 end
     local made = 0
     local perTeam = { 0, 0 }
     for _ = 1, count do
@@ -585,6 +591,7 @@ local trimFirestormPlayers
 function BotManager.OnLevelLoaded()
     BotManager.SetRoundOver(false)
     Firestorm.Reset()
+    Round.Reset(bots, isFirestormMode() and Log.Notice or nil)
     teamCheckAt = 0
     if previousDakar and not isFirestormMode() then
         for _, bot in ipairs(bots) do
@@ -760,7 +767,7 @@ function BotManager.InHangar()
 end
 
 function BotManager.OnPreRoundUpdate()
-    if roundOver or not isFirestormMode() then
+    if roundOver or not isFirestormMode() or Round.Locked() then
         return
     end
     local now = os.clock()
@@ -769,10 +776,11 @@ function BotManager.OnPreRoundUpdate()
     end
     firestormPolicyCheckAt = now + 0.5
     firestormPreRoundEnabled = readFirestormPreRoundPolicy()
-    syncFirestormPreRound()
+    syncFirestormPreRound(bots)
 end
 
 function BotManager.QueueAdd(count, team)
+    if isFirestormMode() and (roundOver or Round.Locked()) then return end
     for _ = 1, count do
         table.insert(addQueue, team or false)
     end
@@ -936,6 +944,7 @@ local function overrideAutoTarget()
 end
 
 function BotManager.QueueManualAdd(count, team)
+    if isFirestormMode() and (roundOver or Round.Locked()) then return 0 end
     if type(count) ~= "number" or count < 1 or count % 1 ~= 0 or (team ~= nil and team ~= 1 and team ~= 2) then
         return 0
     end
@@ -1112,8 +1121,14 @@ function BotManager.SetRoundOver(over)
     Firestorm.Reset()
     teamCheckAt = 0
     firestormPolicyCheckAt, lastWarmupStatus = 0.0, nil
-    if over and isFirestormMode() then
-        humanCreated, humanLoaded = {}, {}
+    if isFirestormMode() then
+        Round.Reset(bots, Log.Notice, over)
+        addQueue, autoBotsAdded = {}, false
+        if over then
+            humanCreated, humanLoaded = {}, {}
+        else
+            autoBotTimer = autoBotCount > 0 and 0 or nil
+        end
     end
     Combat.SetRoundOver(over)
     Log.Notice(over and "round over - bots hold still" or "new round - bots play again")
@@ -1162,7 +1177,14 @@ function BotManager.OnEngineUpdate(deltaTime)
         indexBots()
         lastAlive = nil
     end
-    if isFirestormMode() and trimFirestormPlayers then
+    local dakar = isFirestormMode()
+    local roundStart = dakar and os.clock()
+    if dakar then Round.Update(Clock.now, bots, Vehicles, Governor.Load()) end
+    local formal = dakar and Round.Locked()
+    if formal then
+        autoBotTimer = nil
+        if #addQueue > 0 then table.clear(addQueue) end
+    elseif dakar then
         trimFirestormPlayers()
     end
     if #addQueue > 0 and Clock.now >= nextCreate then
@@ -1196,8 +1218,7 @@ function BotManager.OnEngineUpdate(deltaTime)
             end
         end
     end
-    local dakar = isFirestormMode()
-    if dakar and Clock.now >= teamCheckAt then
+    if dakar and not formal and Clock.now >= teamCheckAt then
         teamCheckAt = Clock.now + 1
         local ok, teams, largest = Firestorm.Reconcile()
         if not ok then
@@ -1209,7 +1230,7 @@ function BotManager.OnEngineUpdate(deltaTime)
             lastLayout = layout
         end
     end
-    if (Config.BotsMakeRoomForHumans or dakar) and autoBotsAdded and autoBotCount > 0 then
+    if not formal and (Config.BotsMakeRoomForHumans or dakar) and autoBotsAdded and autoBotCount > 0 then
         logFirestormRoster()
         makeRoomForHumans(deltaTime)
     end
@@ -1227,7 +1248,7 @@ function BotManager.OnEngineUpdate(deltaTime)
         loggedStride = stride
         Log.Info(string.format("server tick rate %.0f Hz - think every %d tick(s)", Clock.TickRate(), stride))
     end
-    local tickStart = os.clock()
+    local tickStart = roundStart or os.clock()
     local spawnWork = 0.0
     tickIndex += 1
     -- Squads: every bot every 2 s, then one leader a squad.
@@ -1269,21 +1290,22 @@ function BotManager.OnEngineUpdate(deltaTime)
     if humans and #humans == 0 then
         humans = nil -- (only with humans on the server)
     end
-    local canSpawn = not hangar or Firestorm.CanDeploy(Clock.now)
+    local canSpawn = not dakar or (hangar and Firestorm.CanDeploy(Clock.now))
     for _, bot in ipairs(bots) do
+        if formal and (not bot.dakar or bot.dakar.state == "Eliminated") then continue end
         bot.thinkTime = (bot.thinkTime or 0) + deltaTime
         local slot = bot.player.id % stride
         local thinks = (tickIndex + slot) % stride == 0
         start = Perf.Start()
         -- The soldier from this tick's snapshot (living or downed) when fresh, saving calls into the game; else ask it.
-        local soldier, body = nil, nil
+        local soldier, body, manDown = nil, nil, false
         if thinks then
             local entry = even and Perception.Find(alive, bot.player.id) or nil
             local down = even and not entry and Perception.Find(Perception.Downed(), bot.player.id) or nil
             if entry then
                 soldier, body = entry.soldier, entry.soldier
             elseif down then
-                body = down.soldier
+                body, manDown = down.soldier, true
             else
                 soldier, body = bot:Soldier(), bot.player.soldier
             end
@@ -1305,6 +1327,14 @@ function BotManager.OnEngineUpdate(deltaTime)
             else
                 bot.killedSoldier = nil
                 bot.killedGuardUntil = 0.0
+            end
+        end
+        if formal and thinks and not deferPostKill then
+            Round.Observe(bot, soldier, body, Clock.now, BotSpawner, manDown)
+            if not soldier or bot.dakar.state == "Eliminated" then
+                releaseIfNeeded(bot)
+                bot.thinkTime = 0
+                continue
             end
         end
         if soldier and not deferPostKill and humans and farEvery > 1 then
@@ -1393,8 +1423,7 @@ function BotManager.OnEngineUpdate(deltaTime)
                 and tickIndex - lastSpawnTick >= SPAWN_EVERY_TICKS * stride / 2 then
                 -- Up to 3 bot tanks a team from the HQ spawners, else on foot. Every spawn waits until the game allows
                 -- the bot to deploy, up to 10 s more.
-                local firestormDeployReady = hangar or (dakar and BotSpawner.FirestormDeploymentReady())
-                local deployAllowed = bot.player.isSpawnAllowed or firestormDeployReady
+                local deployAllowed = hangar or bot.player.isSpawnAllowed
                 if not deployAllowed
                     and bot.deadTime < Config.RespawnDelay + 10 then
                     Stats.Add("spawnWaitsForGame")
@@ -1410,6 +1439,7 @@ function BotManager.OnEngineUpdate(deltaTime)
                     local spawnStart = os.clock()
                     if not (tank and TankDeploys.Begin(bot)) then
                         if BotSpawner.Spawn(bot, hangar) then
+                            if hangar then bot.dakar = { state="Hangar", hangar=bot.player.soldier } end
                             bot.spawnedOnLevel = true -- (TankDeploys.Wanted)
                             assignSquad(bot)
                         end
@@ -1429,6 +1459,7 @@ function BotManager.OnEngineUpdate(deltaTime)
     end
     local elapsed = os.clock() - tickStart
     Governor.Update(hangar and elapsed or elapsed - spawnWork, deltaTime)
+    if formal then Round.Report(Clock.now, bots, elapsed) end
     if hangar then Firestorm.NoteTick(Clock.now, elapsed, Log.Notice) end
 end
 
