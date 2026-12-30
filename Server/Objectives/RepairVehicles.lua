@@ -35,9 +35,11 @@ local CLAIM_TTL = 0.8 -- s before an unrefreshed claim expires (combat interrupt
 local FAIL_COOLDOWN = 15.0 -- s cooldown per bot/vehicle after stall, draw failure, water block, or approach abort
 local EFFORT_WINDOW = 15.0 -- s to retain no-progress work timers for the same soldier and vehicle across claim expiries
 local MAX_APPROACH_S = 14.0 -- s accumulated chase/no-progress time before abandoning a vehicle
+local MAX_APPROACH_PRIORITY_S = 45.0 -- s the same budget for a human's priority repair request (follows a moving tank)
 local STALL_WORK_BUDGET = 6.0 -- s accumulated active welding time without health gain across interrupts
 local DRAW_WORK_BUDGET = 4.0 -- s accumulated tool-draw time without health gain across interrupts
 local NAV_FAIL_ABORT = 2 -- repair-owned nav failures during approach before abandoning the vehicle
+local PRIORITY_NAV_FAIL_ABORT = 6 -- priority requests tolerate more nav failures while the tank keeps moving
 local SCAN_INTERVAL = 0.4 -- s between candidate scans when a Support bot has no active repair job
 local DAMAGED_CACHE_REFRESH = 0.25 -- s fallback cache period when Vehicles.List() is reused in place
 local ACTIVITY_UPDATE_EVERY = 0.25 -- s between o.activity string refreshes while welding or chasing
@@ -47,6 +49,7 @@ local MIN_HEALED_PARTIAL = 0.5 -- hp threshold distinguishing partial/completed 
 local TANK_DIMS = { halfLen = 3.4, halfWid = 1.65 }
 local ARMORED_CAR_DIMS = { halfLen = 2.7, halfWid = 1.2 }
 local HALFTRACK_DIMS = { halfLen = 2.6, halfWid = 1.15 }
+local TRANSPORT_DIMS = { halfLen = 2.1, halfWid = 0.95 }
 
 local jobs = {} -- botId -> active repair job state
 local claims = {} -- vehicleId -> { botId, soldier, at }
@@ -92,6 +95,47 @@ local function activeRequest(botId)
     return request
 end
 
+-- A Support kit only gets its repair/build tool when the loadout kept it in kit slot 3 (U_BuildTool_Shared).
+-- Server rules can disable build tools, leaving an empty No... placeholder there; such a bot can never repair.
+local function hasRepairTool(bot)
+    local names = bot and bot.loadoutNames
+    local tool = names and names[3]
+    if not tool or tool == "" then
+        return false
+    end
+    local tail = tostring(tool):match("[^/]+$") or ""
+    return tail ~= "" and not tail:find("^No")
+end
+
+-- Whether this bot can actually be sent on a repair job right now: Support with the tool, alive and not downed,
+-- on foot and not swimming, inside its combat area, and not working on something else.
+local function canBeRepairer(bot)
+    if not bot or not bot.player or bot.kitClass ~= "Support" then
+        return false
+    end
+    local soldier = bot.player.soldier
+    if not soldier or not soldier.isAlive or soldier.isInteractiveManDown then
+        return false
+    end
+    if bot.player.inVehicle then
+        return false
+    end
+    if soldier.isSwimming == true then
+        return false
+    end
+    local water = bot.steer and bot.steer.water
+    if water ~= nil and water.swimming == true then
+        return false
+    end
+    if bot.bounds and bot.bounds.outside then
+        return false
+    end
+    if bot.build and bot.build.kind ~= "vehicle" then
+        return false
+    end
+    return hasRepairTool(bot)
+end
+
 local function hasPriorityForVehicle(vehicleId)
     for botId, request in pairs(requests) do
         if Clock.now >= request.untilAt or not request.entity or not request.entity.isValid then
@@ -115,18 +159,11 @@ function RepairVehicles.AssignRequest(bot, teamId, entity, duration)
     if not Behavior.ProEnabled() or not bot or not bot.player or not bot.player.id then
         return false
     end
-    if bot.kitClass ~= "Support" or not entity or not entity.isValid or not entity.uniqueId then
+    if not entity or not entity.isValid or not entity.uniqueId or not canBeRepairer(bot) then
         return false
     end
     local botId = bot.player.id
     if activeRequest(botId) or jobs[botId] then
-        return false
-    end
-    if bot.build and bot.build.kind ~= "vehicle" then
-        return false
-    end
-    local soldier = bot.player.soldier
-    if not soldier or not soldier.isAlive or bot.player.inVehicle then
         return false
     end
     requests[botId] = { vehicleId = entity.uniqueId, entity = entity, team = teamId,
@@ -162,11 +199,7 @@ function RepairVehicles.CanAssign(bot)
     if activeRequest(botId) or jobs[botId] then
         return false
     end
-    if bot.build and bot.build.kind ~= "vehicle" then
-        return false
-    end
-    local soldier = bot.player.soldier
-    return soldier ~= nil and soldier.isAlive and not bot.player.inVehicle
+    return canBeRepairer(bot)
 end
 
 -- Drops all pending Pro assignments (used when switching into Firestorm). Existing jobs release themselves on
@@ -201,9 +234,27 @@ local function vehicleDims(v)
         dims = ARMORED_CAR_DIMS
     elseif lower:find("/veh_halftrack_", 1, true) then
         dims = HALFTRACK_DIMS
+    elseif lower:find("/veh_transport_", 1, true) and not lower:find("higgins", 1, true)
+        and not lower:find("boat", 1, true) and not lower:find("ship", 1, true) then
+        -- Land transports (Willys / Kubelwagen / trucks) were repairable by the old Pro repair order; keep that
+        -- after the move to hull-based positioning. Watercraft are not repaired on foot.
+        dims = TRANSPORT_DIMS
     end
     dimsCache[vtype] = dims
     return dims or nil
+end
+
+-- True when the target is a vehicle type Support bots can repair (tank, armoured car, halftrack or land transport).
+-- RepairCall uses this so it never promises repairers for a target RepairVehicles would immediately drop.
+function RepairVehicles.CanRepairEntity(entity)
+    if not entity or not entity.isValid then
+        return false
+    end
+    local kind = tostring(entity.controllableType or "")
+    if kind == "" or kind == "?" then
+        return false
+    end
+    return vehicleDims({ type = kind, airplane = false }) ~= nil
 end
 
 -- Reads live crew team from the first occupied seat (fast path for active jobs and winning candidates).
@@ -610,7 +661,7 @@ end
 
 -- Nothing to fight: if this Support bot has or finds a nearby damaged friendly vehicle, approach and repair it.
 local function move(bot, transform, deltaTime, priority)
-    if bot.kitClass ~= "Support" or bot.buildTest then
+    if bot.kitClass ~= "Support" or bot.buildTest or not hasRepairTool(bot) then
         return false
     end
     local soldier = bot:Soldier()
@@ -669,7 +720,8 @@ local function move(bot, transform, deltaTime, priority)
                 local dist = vPos and flatDist(feet.x, feet.z, vPos.x, vPos.z) or math.huge
                 local speedSq = (v.velocityX or 0) ^ 2 + (v.velocityZ or 0) ^ 2
                 local activeBuild = job.welding and bot.build and bot.build.kind == "vehicle" and bot.build.id == job.vehicleId
-                if liveTeam == team and maxHp > 0 and hp >= maxHp * REPAIR_STOP_FRAC and not activeBuild then
+                if (liveTeam == team or (job.priority and liveTeam == 0)) and maxHp > 0
+                    and hp >= maxHp * REPAIR_STOP_FRAC and not activeBuild then
                     if job.everWelded and job.totalHealed >= MIN_HEALED_PARTIAL then
                         Stats.Add("supportVehRepairsDone")
                         Log.Limited("support repair done", string.format("repair: %s finished %s (%.0f -> %.0f / %.0f hp, +%.0f hp in %.1f s)",
@@ -678,10 +730,10 @@ local function move(bot, transform, deltaTime, priority)
                     releaseJob(bot, botId, job.vehicleId)
                     clearVehicleEfforts(job.vehicleId)
                     job = nil
-                elseif liveTeam ~= team or not vPos or hp <= 0 or maxHp <= 0
+                elseif (liveTeam ~= team and not (job.priority and liveTeam == 0)) or not vPos or hp <= 0 or maxHp <= 0
                     or (not job.priority and dist > ABANDON_RANGE * (1 + 0.6 * Behavior.For(team).engineer))
-                    or speedSq > MAX_CHASE_SPEED * MAX_CHASE_SPEED
-                    or Bounds.IsOutside(vPos, team) or Water.IsWaterAt(vPos.x, vPos.y, vPos.z) then
+                    or (not job.priority and speedSq > MAX_CHASE_SPEED * MAX_CHASE_SPEED)
+                    or (not job.priority and (Bounds.IsOutside(vPos, team) or Water.IsWaterAt(vPos.x, vPos.y, vPos.z))) then
                     if job.loggedStart then
                         Stats.Add("supportVehRepairAborts")
                     end
@@ -814,7 +866,8 @@ local function move(bot, transform, deltaTime, priority)
             return false
         end
         job.chaseWorkTime += deltaTime
-        if job.chaseWorkTime > MAX_APPROACH_S then
+        local approachLimit = job.priority and MAX_APPROACH_PRIORITY_S or MAX_APPROACH_S
+        if job.chaseWorkTime > approachLimit then
             setCooldown(botId, target.id)
             Stats.Add("supportVehRepairAborts")
             Log.Limited("support repair abort", string.format("repair: %s aborted approach to %s (hull %.1f m, dy %.1f m, %.1f s)",
@@ -852,7 +905,8 @@ local function move(bot, transform, deltaTime, priority)
             if reqAfter ~= 0 and reqAfter ~= reqBefore then
                 job.ownedRequest = reqAfter
             end
-            if job.chaseFails >= NAV_FAIL_ABORT then
+            local navAbort = job.priority and PRIORITY_NAV_FAIL_ABORT or NAV_FAIL_ABORT
+            if job.chaseFails >= navAbort then
                 setCooldown(botId, target.id)
                 Stats.Add("supportVehRepairAborts")
                 Log.Limited("support repair abort", string.format("repair: %s aborted approach to %s (%d nav fails, hull %.1f m)",

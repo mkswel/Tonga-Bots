@@ -19,7 +19,7 @@ local CALL_COOLDOWN = 15.0
 local LAST_TANK_TIME = 90.0
 local POLL_PERIOD = 0.1       -- Q read interval, only while damaged player tanks exist
 local SCAN_PERIOD = 0.5       -- cheap player.vehicle/health scan; never reads input
-local AUTO_COOLDOWN = 10.0
+local AUTO_COOLDOWN = 5.0
 local AUTO_MIN_DAMAGE = 0.90
 local MONITOR_PERIOD = 2.0
 
@@ -82,7 +82,7 @@ end
 local function callerTank(player, from, now)
     local pv = player.vehicle
     if pv and pv.isValid then
-        lastTank[player.id] = { entity = pv, at = now, teamId = player.teamId }
+        lastTank[player.id] = { entity = pv, at = now, teamId = player.teamId, inVehicle = true }
         return pv
     end
     local remember = lastTank[player.id]
@@ -100,6 +100,9 @@ end
 -- so a player tank cannot get three Pro repairers plus a fourth ordinary repairer.
 function RepairCall.Dispatch(teamId, entity)
     if not Behavior.ProEnabled() or not entity or not entity.isValid or not entity.uniqueId then
+        return 0
+    end
+    if not RepairVehicles.CanRepairEntity(entity) then
         return 0
     end
     local vehicleId = entity.uniqueId
@@ -153,13 +156,20 @@ function RepairCall.Call(player)
     if not isGroundVehicle(tank) then
         return "只能修理地面载具（坦克等），飞机修不了"
     end
+    if not RepairVehicles.CanRepairEntity(tank) then
+        return "支援兵只能修理坦克、装甲车、半履带和陆上运输车；这种载具修不了"
+    end
     local frac = VehicleRepair.HealthFraction(tank)
     if frac and frac >= 0.995 then
         return "你的坦克血量是满的，不需要修理"
     end
+    local before = RepairVehicles.CountRepairers(tank.uniqueId)
     local sent = RepairCall.Dispatch(player.teamId, tank)
     if sent == 0 then
-        return "没有可用的支援兵（都阵亡或在载具里）"
+        if before > 0 then
+            return string.format("%d 名支援兵已在赶往修理你的载具", before)
+        end
+        return "没有能修车的支援兵（阵亡、没有修理工具或在载具里）"
     end
     lastCallAt[player.id] = now
     Stats.Add("repairCalls")
@@ -172,7 +182,7 @@ function RepairCall.OnVehicleDamage(vehicle, damage, _giver, _isBullet, _positio
     if not Behavior.ProEnabled() or not vehicle or not vehicle.isValid or damage < 1 then
         return
     end
-    if not vehicle.uniqueId or not isGroundVehicle(vehicle) then
+    if not vehicle.uniqueId or not isGroundVehicle(vehicle) or not RepairVehicles.CanRepairEntity(vehicle) then
         return
     end
     local ok, driver = pcall(function()
@@ -182,7 +192,7 @@ function RepairCall.OnVehicleDamage(vehicle, damage, _giver, _isBullet, _positio
         return
     end
     local now = Clock.now
-    lastTank[driver.id] = { entity = vehicle, at = now, teamId = driver.teamId }
+    lastTank[driver.id] = { entity = vehicle, at = now, teamId = driver.teamId, inVehicle = true }
     candidates[driver.id] = { player = driver, entity = vehicle }
     local id = vehicle.uniqueId
     if lastAutoAt[id] and now - lastAutoAt[id] < AUTO_COOLDOWN then
@@ -216,8 +226,11 @@ local function scanCandidates(now)
         if player.onlineId ~= 0 then
             local id = player.id
             local pv = player.vehicle
+            local entry = lastTank[id]
             if pv and pv.isValid and isGroundVehicle(pv) then
-                lastTank[id] = { entity = pv, at = now, teamId = player.teamId }
+                lastTank[id] = { entity = pv, at = now, teamId = player.teamId, inVehicle = true }
+            elseif entry and entry.entity ~= pv then
+                entry.inVehicle = false
             end
             local remember = lastTank[id]
             if remember and remember.entity and remember.entity.isValid and now - remember.at < LAST_TANK_TIME then
@@ -260,7 +273,8 @@ function RepairCall.Update(deltaTime)
         local now = Clock.now
         for _, entry in pairs(lastTank) do
             local entity = entry.entity
-            if entity and entity.isValid and now - entry.at < LAST_TANK_TIME + 60 then
+            if entry.inVehicle and entity and entity.isValid and now - entry.at < LAST_TANK_TIME + 60
+                and RepairVehicles.CanRepairEntity(entity) then
                 local frac = VehicleRepair.HealthFraction(entity)
                 if not frac or frac < 0.995 then
                     local id = entity.uniqueId
