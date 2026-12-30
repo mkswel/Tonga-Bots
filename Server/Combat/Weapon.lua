@@ -1,16 +1,10 @@
 -- The gun: its game data (ballistics, falloff, fire logic, magazine), live ammo and reload state, effective range,
 -- the ammo check and keeping the right gun in hand. Every value is the game's own; no weapon stats of ours.
 
-local Behavior = require('../Behavior')
 local Log = require('../Log')
 local Stats = require('../Stats')
 
 local Weapon = {}
-
-local function isFirestormMode()
-    local mode = tostring(Game:GetGameMode())
-    return mode == "DakarSquad0" or mode == "DakarDuo0" or mode == "DakarSolo0"
-end
 
 -- FireLogicType values (reflected enums read as integers).
 local FIRE_LOGIC_BOLT = 1
@@ -124,16 +118,13 @@ end
 -- How far the gun in hand should shoot (0 = no limit); beyond it the bot holds fire and closes in on a path.
 -- Sidearm 35 m (pistols miss at range); automatics 2x the falloff end, at least 70 m (falloff end is minimum damage,
 -- not zero); semi / bolt guns no limit.
-function Weapon.HoldFireRange(combat, profile)
-    if isFirestormMode() then
-        return 2.2
-    end
+function Weapon.HoldFireRange(combat)
     if combat.onSidearm then
-        return 35.0 * profile.rangeScale
+        return 35.0
     end
     -- (The primary's falloff end, read once per life - Firing.)
     if combat.gunAutomatic and (combat.falloffEnd or 0) > 0 then
-        return math.max(70.0, combat.falloffEnd * 2.0) * profile.rangeScale
+        return math.max(70.0, combat.falloffEnd * 2.0)
     end
     return 0.0
 end
@@ -156,7 +147,7 @@ function Weapon.CheckAmmo(bot, combat, soldier, deltaTime)
         end
     end
     combat.primaryRoundsMax = math.max(combat.primaryRoundsMax, combat.primaryRounds)
-    local low = combat.primaryRounds >= 0 and combat.primaryRoundsMax > 0 and combat.primaryRounds < combat.primaryRoundsMax * (0.25 + 0.15 * Behavior.For(bot.player.teamId).supply)
+    local low = combat.primaryRounds >= 0 and combat.primaryRoundsMax > 0 and combat.primaryRounds * 4 < combat.primaryRoundsMax
     if low and not combat.lowAmmo then
         Stats.Add("lowAmmo")
         Log.Limited("low ammo", string.format("%s low on ammo: %d of %d primary rounds", bot.name, combat.primaryRounds, combat.primaryRoundsMax))
@@ -182,9 +173,6 @@ function Weapon.EnsurePrimary(bot, combat, soldier, action, deltaTime, busy)
     local weapons = soldier.weaponsComponent
     local current = weapons and weapons.currentWeaponSlot
     local primary, sidearm = Weapon.SlotRounds(soldier, 0), Weapon.SlotRounds(soldier, 1)
-    if primary <= 0 and sidearm <= 0 then
-        return
-    end
     if combat.onSidearm and primary > 0 then
         combat.onSidearm = false
     elseif not combat.onSidearm and primary <= 0 and sidearm > 0 then

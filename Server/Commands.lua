@@ -2,11 +2,12 @@
 -- Settings changed here are saved to plugins\Tonga-Bots\data\settings.txt and loaded again at the next start, over
 -- Shared/Config.lua's values.
 
-local Behavior = require('Behavior')
 local Config = require('../Shared/Config')
 local Log = require('Log')
 local Report = require('Report')
 local Reinforcements = require('Objectives/Reinforcements')
+local RouteRecorder = require('RouteRecorder')
+local RepairCall = require('RepairCall')
 
 local Commands = {}
 
@@ -67,9 +68,6 @@ end
 
 -- `text` as a value of the setting's type, or nil when it isn't one. Text in double quotes is unescaped to match %q.
 local function parse(key, text)
-    if Behavior.Key(key) then
-        return Behavior.Parse(key, unquote(text))
-    end
     if key == "NavMapExport" then
         local lower = unquote(text):lower()
         if lower == "auto" then
@@ -98,19 +96,10 @@ local function parse(key, text)
 end
 
 local function save()
-    Behavior.Refresh()
     local lines = {}
     for _, key in ipairs(names) do
         if Config[key] ~= defaults[key] then
             table.insert(lines, key .. " " .. show(Config[key]))
-        end
-        if Behavior.Key(key) then
-            for team = 1, 2 do
-                local value = Behavior.Override(team, key)
-                if value ~= nil then
-                    table.insert(lines, "team" .. team .. "." .. key .. " " .. show(value))
-                end
-            end
         end
     end
     if #lines == 0 then
@@ -127,16 +116,11 @@ local function load()
     end
     for line in text:gmatch("[^\r\n]+") do
         local name, raw = line:match("^%s*(%S+)%s+(.-)%s*$")
-        local team, field = (name or ""):match("^team([12])%.(.+)$")
-        local key = team and Behavior.Key(field) or (name and findSetting(name))
+        local key = name and findSetting(name)
         local value = key and parse(key, raw)
         if value ~= nil then
-            if team then
-                Behavior.Set(tonumber(team), key, value)
-            else
-                Config[key] = value
-            end
-            Log.Notice(string.format("setting %s = %s (from data\\%s)", name, show(value), SETTINGS_FILE))
+            Config[key] = value
+            Log.Notice(string.format("setting %s = %s (from data\\%s)", key, show(value), SETTINGS_FILE))
         else
             Log.Warn(string.format("data\\%s: ignored line \"%s\"", SETTINGS_FILE, line))
         end
@@ -157,7 +141,7 @@ local function isAdmin(player)
 end
 
 local commands = {}
-local adminOnly = { set = true, reset = true, add = true, kickall = true, callin = true }
+local adminOnly = { set = true, reset = true, add = true, kickall = true, callin = true, route = true }
 
 function commands.report(player, args)
     Report.Save(player, args)
@@ -169,6 +153,40 @@ end
 
 function commands.callin(player, args)
     reply(player, Reinforcements.Command(player, args))
+end
+
+-- "!bots route ...": the same recorder as the BFV路径训练 app, usable from chat (start / stop / list / delete / rename).
+function commands.route(player, args)
+    local sub, rest = args:match("^(%S*)%s*(.-)%s*$")
+    sub = (sub or ""):lower()
+    if sub == "start" then
+        reply(player, RouteRecorder.Start(player, rest))
+    elseif sub == "stop" then
+        reply(player, RouteRecorder.Stop(player))
+    elseif sub == "list" then
+        reply(player, RouteRecorder.List())
+    elseif sub == "delete" then
+        local spec = tostring(Game:GetMapName() or "") .. "|" .. tostring(Game:GetGameMode() or "") .. "|" .. rest
+        reply(player, RouteRecorder.Delete(spec))
+    elseif sub == "rename" then
+        local oldName, newName = rest:match("^([^|]*)|(.*)$")
+        if not oldName then
+            reply(player, "用法: " .. PREFIX .. " route rename 旧名字|新名字")
+            return
+        end
+        local spec = tostring(Game:GetMapName() or "") .. "|" .. tostring(Game:GetGameMode() or "") .. "|" .. oldName .. "|" .. newName
+        reply(player, RouteRecorder.Rename(spec))
+    elseif sub == "reload" then
+        reply(player, RouteRecorder.Reload())
+    else
+        reply(player, PREFIX .. " route start <名字> | stop | list | delete <名字> | rename 旧名|新名 | reload")
+    end
+end
+
+-- "!bots repair": summon the nearest support bots to repair a damaged friendly ground tank near the caller.
+function commands.repair(player)
+    local message = RepairCall.Call(player)
+    reply(player, message or "附近 60 米内没有需要修理的友军坦克")
 end
 
 function commands.settings(player)
@@ -195,9 +213,7 @@ function commands.set(player, args)
     local value = parse(key, raw)
     if value == nil then
         local hint
-        if Behavior.Key(key) then
-            hint = Behavior.Hint(key)
-        elseif key == "AutoBotCount" then
+        if key == "AutoBotCount" then
             hint = "auto or a number, 0 or more"
         elseif key == "NavMapExport" then
             hint = 'false or "auto"'
@@ -231,7 +247,7 @@ function commands.reset(player, args)
     local key = findSetting(args)
     if args:lower() == "all" then
         for _, k in ipairs(names) do
-            Behavior.Set("all", k, defaults[k])
+            Config[k] = defaults[k]
         end
     elseif key then
         Config[key] = defaults[key]
@@ -247,94 +263,6 @@ function commands.reset(player, args)
     reply(player, key and (key .. " = " .. show(Config[key])) or "all settings back to Config.lua's")
 end
 
--- Behavior views are public, writes use exactly the same permissions as !bots set.
-local scopes = { all = "all", global = "global", team1 = 1, team2 = 2, ["1"] = 1, ["2"] = 2 }
-local function behaviorHelp(player)
-    reply(player, "!bots behavior settings [global|team1|team2|all] | get <scope> <key>")
-    reply(player, "!bots behavior set <scope> <key> <value> | reset <scope> [key|all]")
-    reply(player, "global keeps team overrides, all clears them, team1/2 override (*). Sliders 0-100, normal 50.")
-    reply(player, Behavior.Sliders)
-    reply(player, "respawn/giveup: seconds | spawn: 0..1 | order: objective/roam/stop")
-end
-
-local function behaviorSettings(player, scope, key)
-    local list = {}
-    local label = type(scope) == "number" and "team" .. scope or "global"
-    for _, k in ipairs(Behavior.Keys) do
-        if not key or k == key then
-            local own = type(scope) == "number" and Behavior.Override(scope, k) ~= nil
-            table.insert(list, k .. (own and "*" or "") .. "=" .. show(Behavior.Value(scope, k)))
-            if #list == 3 then
-                reply(player, label .. " " .. table.concat(list, ", "))
-                list = {}
-            end
-        end
-    end
-    if #list > 0 then
-        reply(player, label .. " " .. table.concat(list, ", "))
-    end
-end
-
-function commands.behavior(player, args)
-    local action, target, name, raw = args:lower():match("^(%S*)%s*(%S*)%s*(%S*)%s*(.-)$")
-    if action == "" or action == "help" then
-        behaviorHelp(player)
-        return
-    end
-    local scope = scopes[target]
-    if action == "settings" and target == "" then
-        scope = "global"
-    end
-    if not scope then
-        reply(player, "scope: global | all | team1 | team2")
-        return
-    end
-    local key = Behavior.Key(name)
-    local reset = action == "reset"
-    local entire = reset and (name == "" or name == "all")
-    if (action == "settings" and name == "") or (action == "get" and key and raw == "") then
-        if scope == "all" then
-            behaviorSettings(player, "global", key)
-            behaviorSettings(player, 1, key)
-            behaviorSettings(player, 2, key)
-        else
-            behaviorSettings(player, scope, key)
-        end
-        return
-    end
-    if not ((action == "set" and key) or (reset and (entire or key) and raw == "")) then
-        reply(player, "unknown behavior or invalid syntax - !bots behavior help")
-        return
-    end
-    if not isAdmin(player) then
-        reply(player, "only the server's admins (Admins in Config.lua) can do that")
-        return
-    end
-    local value
-    if not reset then
-        value = parse(key, raw)
-        if value == nil then
-            reply(player, key .. " takes " .. Behavior.Hint(key))
-            return
-        end
-    end
-    for _, k in ipairs(Behavior.Keys) do
-        if entire or k == key then
-            if reset then
-                value = type(scope) ~= "number" and defaults[k] or nil
-            end
-            Behavior.Set(scope, k, value)
-        end
-    end
-    save()
-    local message = "behavior " .. action .. " " .. target .. " " .. (key or "all")
-    if key then
-        message ..= " = " .. show(Behavior.Value(scope, key))
-    end
-    Log.Notice(tostring(player.name) .. " " .. message)
-    reply(player, message)
-end
-
 function commands.add(player, args)
     local count, team = args:match("^(%d+)%s*(%d*)$")
     count, team = tonumber(count), tonumber(team)
@@ -342,12 +270,17 @@ function commands.add(player, args)
         reply(player, "usage: " .. PREFIX .. " add <count> [team 1 or 2]")
         return
     end
-    local added = BotManager.QueueManualAdd(count, team)
-    if added == 0 then
+    local current = #BotManager.GetBots() + BotManager.QueuedAddCount()
+    count = math.max(0, math.min(count, Config.MaxBots - current))
+    if count == 0 then
         reply(player, string.format("already at MaxBots (%d)", Config.MaxBots))
         return
     end
-    reply(player, string.format("%d bot(s) joining one at a time - automatic population target updated", added))
+    -- (They join one at a time: many at once crashes joining players' games.)
+    BotManager.QueueAdd(count, team)
+    -- Keep them: raise the maintained count (and team share when a team is named) so room-for-humans doesn't trim them.
+    local target = BotManager.RaiseTarget(current + count, team)
+    reply(player, string.format("%d bot(s) joining one at a time - keeping up to %d", count, target))
 end
 
 function commands.kickall(player)
@@ -358,9 +291,11 @@ function commands.kickall(player)
 end
 
 function commands.help(player)
-    reply(player, PREFIX .. " report <what happened> | perf | settings | behavior help")
+    reply(player, PREFIX .. " report <what happened> | perf | settings")
     if isAdmin(player) then
         reply(player, PREFIX .. " set amount <count|auto> | set <setting> <value> | reset <setting|all> | add <count> [team] | kickall | callin [supply|smoke|arty|vehicle|v1]")
+        reply(player, PREFIX .. " route start <名字> | stop | list | delete <名字> | rename 旧名|新名 | reload")
+        reply(player, PREFIX .. " repair | 游戏内按 Q 呼叫修车")
     end
 end
 
@@ -375,10 +310,14 @@ function Commands.Install(botManager)
     end
     table.sort(names)
     load()
-    Commands.BeginLauncherSession()
-    Behavior.Refresh()
 
     Events:Subscribe("Player:Chat", function(player, channel, text)
+        local trimmed = (text or ""):match("^%s*(.-)%s*$")
+        if trimmed == "修车" or trimmed == "修理" then
+            local message = RepairCall.Call(player)
+            reply(player, message or "附近 60 米内没有需要修理的友军坦克")
+            return false
+        end
         local command, word, args = text:match("^%s*(%S+)%s*(%S*)%s*(.-)%s*$")
         if not command or command:lower() ~= PREFIX then
             return nil
@@ -392,49 +331,6 @@ function Commands.Install(botManager)
         end
         return false
     end)
-end
-
--- Trusted local launcher bridge shares the same persistence path as chat changes.
-function Commands.SaveBehavior()
-    save()
-end
-
--- A launcher lifetime resets only the 20 behavior settings, once per instance.
--- The receipt survives plugin reloads so changes made within the same launcher remain usable.
-local launcherSession = nil
-function Commands.BeginLauncherSession()
-    local raw = File:Read("tpv-launch-session.txt")
-    local id = raw and raw:match("^TPV1 (%x+)\n$")
-    if not id or #id ~= 32 or raw == launcherSession then return false end
-    if File:Read("tpv-active-session.txt") == raw then
-        launcherSession = raw
-        return false
-    end
-    local backup = {}
-    for _, key in ipairs(Behavior.Keys) do
-        backup[key] = { global = Behavior.Value("global", key),
-            one = Behavior.Override(1, key), two = Behavior.Override(2, key) }
-    end
-    local ok = pcall(function()
-        for _, key in ipairs(Behavior.Keys) do
-            Behavior.Set("all", key, Behavior.Default(key))
-        end
-        save()
-        File:Write("tpv-active-session.txt", raw)
-    end)
-    if not ok then
-        for key, value in pairs(backup) do
-            Behavior.Set("global", key, value.global)
-            Behavior.Set(1, key, value.one)
-            Behavior.Set(2, key, value.two)
-        end
-        Behavior.Refresh()
-        Log.Warn("launcher behavior reset could not be saved; retrying next tick")
-        return nil
-    end
-    launcherSession = raw
-    Log.Notice("launcher restarted: all 20 behavior settings restored to upstream defaults")
-    return true
 end
 
 return Commands

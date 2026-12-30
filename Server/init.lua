@@ -33,6 +33,8 @@ local Perception = require('Combat/Perception')
 local Melee = require('Combat/Melee')
 local DeathLog = require('DeathLog')
 local SquadLead = require('Objectives/SquadLead')
+local RouteRecorder = require('RouteRecorder')
+local RepairCall = require('RepairCall')
 
 -- Where bot crews' shells land (TONGA's Health:WorldDamage: damage to anything but a soldier, with its position).
 Events:Subscribe("Health:WorldDamage", TankGun.OnWorldDamage)
@@ -46,6 +48,8 @@ Events:Subscribe("Vehicle:Damage", ArmourHits.OnVehicleDamage)
 Events:Subscribe("Vehicle:Damage", Flying.OnVehicleDamage)
 -- Vehicle self-repair & smoke/quick-repair damage tracker.
 Events:Subscribe("Vehicle:Damage", VehicleRepair.OnVehicleDamage)
+-- A human-driven tank hit: support bots head over to repair it on their own.
+Events:Subscribe("Vehicle:Damage", RepairCall.OnVehicleDamage)
 
 -- Counts bots' real bullet hits for TEST SUMMARY and tells a bot who shot it; the damage stays the game's own.
 Combat.InstallHooks(BotManager.GetBot)
@@ -74,6 +78,8 @@ Events:Subscribe("UpdateManager:Update", function(deltaTime, pass)
         PlaneRecorder.Update(deltaTime)
         Perf.Stop("vehicles", start)
         BotManager.OnEngineUpdate(deltaTime)
+        RouteRecorder.Update(deltaTime)
+        RepairCall.Update(deltaTime)
         TestRotation.Update(deltaTime)
         WindowTest.Update(deltaTime)
         VehicleTest.Update(deltaTime)
@@ -109,6 +115,7 @@ Events:Subscribe("Level:Loaded", function()
     VehicleTest.Reset()
     BuildTest.Reset()
     StationRaidTest.Reset()
+    RouteRecorder.Reset()
     TestRotation.OnLevelLoaded()
     SquadLead.Reset()
 end)
@@ -120,7 +127,6 @@ Events:Subscribe("Server:RoundOver", function()
 end)
 
 Events:Subscribe("Server:RoundReset", function()
-    require('ServerRules').Reset()
     BotManager.SetRoundOver(false)
 end)
 
@@ -161,6 +167,5 @@ end)
 -- `!bots ...` chat commands and the settings saved by them (Commands.lua, Report.lua).
 require('Report').Install(BotManager)
 require('Commands').Install(BotManager)
-require('LauncherBridge').Install(BotManager)
 
 Log.Notice("loaded")

@@ -86,6 +86,12 @@ function VehicleRepair.IsRepairing(vehicleId)
     return isActiveRepairState(s, Clock.now)
 end
 
+-- The vehicle entity's health fraction (0..1), or nil when it can't be read. For RepairCall's damaged check.
+function VehicleRepair.HealthFraction(entity)
+    local hp, max, frac = readHealth(entity)
+    return frac
+end
+
 -- True while self-repair or pre-repair braking is active (or immediately due on this tick),
 -- so TankGun keeps tracking without firing phantom shots that UpdateGround would immediately clear.
 -- Returns false when `hullTurnNeeded` or `closeThreat` (last tick's: target within REPAIR_CLOSE_THREAT_RANGE or enemy

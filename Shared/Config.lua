@@ -31,12 +31,21 @@ local Config = {
     -- true: a bot leaves when a real player joins its team, and comes back when the player leaves.
     BotsMakeRoomForHumans = true,
 
+    -- Bot shooting accuracy: how far off a bot's aim can be. 1 = the original accuracy, higher = they miss more
+    -- (2 = about twice the spread, 3 = noticeably sloppy). 0 = near-perfect aim. Applies to every target.
+    BotAimError = 5.0,
+
+    -- 0-1: chance that a bot advancing toward an objective takes a recorded route (yours from the BFV路径训练 app or
+    -- "!bots route start/stop", plus the built-in ones) instead of the navmesh, when one leads toward its goal.
+    -- 1 = always walk the trained routes (forced mode). 0 = only after the navmesh fails.
+    RandomRouteChance = 1,
+
     -- Squad size, and how many squads there can be.
     SquadSize = 4,
     MaxSquads = 32,
 
     -- Seconds before a dead bot spawns again.
-    RespawnDelay = 1.0,
+    RespawnDelay = 15.0,
 
     -- Seconds a downed bot waits for a revive before giving up.
     GiveUpSeconds = 15.0,
@@ -47,33 +56,16 @@ local Config = {
     -- Weapon slots a bot gets: 0 primary, 1 sidearm, 2 and 5 gadgets, 6 grenade.
     LoadoutSlots = { 0, 1, 2, 5, 6 },
 
-    -- What bots do: "objective" (play the mode), "roam" (wander) or "stop" (no ordinary movement order, still fights).
+    -- What bots do: "objective" (play the mode), "roam" (wander) or "stop" (stand still).
     DefaultOrder = "objective",
-
-    -- Team behavior defaults. 0..100, with 50 preserving the original decisions. See !bots behavior help.
-    AttackPressure = 50,         -- commit attackers and keep advancing under fire
-    BattleAttraction = 50,       -- prefer recently spotted concentrations of enemies
-    EngagementDistance = 50,     -- higher means longer infantry engagements
-    FlankingAbility = 50,        -- seek weaker flags and approach from the side
-    DefenseCommitment = 50,      -- post guards and relieve threatened objectives
-    ObjectiveDiscipline = 50,    -- stay on task instead of following distractions
-    SquadCohesion = 50,          -- follow squadmates and human leaders
-    Awareness = 50,              -- sight cone, hearing, notice time and memory
-    ReactionSpeed = 50,          -- time from noticing to being ready to fire
-    Marksmanship = 50,           -- infantry aim accuracy and burst control
-    CoverDiscipline = 50,        -- cover, stance and smoke
-    ReviveWillingness = 50,      -- rescue search radius and risk under fire
-    ResupplyWillingness = 50,    -- health/ammo thresholds, search and supply cadence
-    EngineeringWillingness = 50, -- repair reach and building jobs
-    AntiVehicleWillingness = 50, -- anti-armour class mix, pursuit and engagements
-    VehicleUtilization = 50,     -- free vehicles, passenger seats and HQ deployments
 
     ---------------------------------------------------------------------------------------------------------------
     -- Performance
     ---------------------------------------------------------------------------------------------------------------
 
     -- Milliseconds of work per second the bots may use. Above it they look around and plan less often.
-    BotWorkBudgetMs = 300,
+    -- (Raised 300 -> 500: the i9 host has headroom; higher budget = less pathfinding throttling on complex maps.)
+    BotWorkBudgetMs = 500,
 
     -- true: bots with nothing going on think half as often. Saves time; they react a little later.
     CalmBotsHalfRate = false,
@@ -116,7 +108,8 @@ local Config = {
 
     -- Mark walls the map's navigation data misses on a new path. Off: it once blocked the defenders' spawn exit on
     -- Narvik Rush. Helps on Devastation Rush.
-    PathWallMarks = false,
+    -- (On for Al Marj: bots kept walking into unmarked walls/corners.)
+    PathWallMarks = true,
 
     -- Log the map's walkable ground as a height map, for the trails page. false, "auto", or { x0, x1, z0, z1, step, y }.
     NavMapExport = false,

@@ -76,6 +76,8 @@ Type these in chat. Nobody else sees them.
 | `!bots add 5` | Adds 5 bots now. `!bots add 5 2` adds them to team 2 |
 | `!bots kickall` | Removes every bot until the next map |
 | `!bots help` | Lists the commands |
+| `!bots route start <名字>` | 开始录制路线（本整合包：BFV路径训练）; `route stop` 保存, `route list` / `delete` / `rename` 管理 |
+| `!bots repair` | 召唤最近的支援兵来修你的坦克（聊天发 修车 / 修理, 或游戏内按 Q 也行） |
 
 At first, everyone can use every command. On a public server, open `Shared\Config.lua` in a text editor and put
 your name in `Admins`, e.g. `Admins = { "YourName" },`. Then only the players listed there can change settings or
@@ -96,23 +98,6 @@ The settings you might want to change, with `!bots set` or in `Shared\Config.lua
 
 Settings changed in chat are saved in `plugins\Tonga-Bots\data\settings.txt`, and they win over `Config.lua`.
 Delete that file, or use `!bots reset all`, to go back to `Config.lua`'s values.
-
-### Server equipment rules
-
-Bots choose their infantry class, weapons and fixed equipment from the server's applied equipment rules.
-Disabled weapon categories also apply to tanker and pilot inventories. A restricted slot with no legal choice is
-explicitly emptied, including melee weapons. Firestorm keeps its melee-only deployment rules.
-
-In other modes, bots with a melee weapon and no primary or sidearm close in on nearby infantry and strike
-at arm's length. They resume their orders when they lose sight of the enemy or cannot reach them.
-
-In Tonga-Pilot, save the server rules and select **Start next round** to apply them. Bots read the game's active
-rules when deploying. Saving a draft leaves the current round and living bots' equipment unchanged.
-After a melee-only round, you can re-enable individual primary categories and leave sidearms disabled.
-Bots whose class has an eligible primary equip one on deployment. Other classes can still be melee-only.
-If the runtime cannot provide the settings, dependency asset or a safe empty slot, bots wait to deploy and report the
-reason. If the runtime hides part of the weapon list, the plugin can still identify the game's standard primaries.
-Unidentified primaries stay unavailable under partial restrictions.
 
 ## Known issues
 
@@ -150,10 +135,3 @@ lists every bot decision. This is meant for developers, and the log gets very lo
 ## AI use
 
 AI was used in making Tonga-Bots. Every change is tested on a real server before it is released.
-
-## Offline equipment tests
-
-With Python 3 and the standalone Luau CLI installed, run `python Tests/run_server_rules.py <path-to-luau>`.
-Keep `luau-compile` beside `luau`. The runner compiles the plugin and tests the actual rules, loadout, infantry
-selection, native infantry deployment and vehicle crew deployment modules against a synthetic host.
-See [Server equipment rules](docs/ServerEquipmentRules.md) for the integration and timing contract.

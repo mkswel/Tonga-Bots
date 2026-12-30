@@ -1,7 +1,7 @@
 -- One bot: its player, its input and its per-life state. Each tick the brain (combat first, then the order) writes
 -- bot.move, bot.action and the view, and Bot:ApplyInput turns that into the EntryInput the game reads at PreSim.
 
-local Behavior = require('Behavior')
+local Config = require('../Shared/Config')
 local Log = require('Log')
 local Stats = require('Stats')
 local Steering = require('Movement/Steering')
@@ -25,34 +25,9 @@ local Build = require('Objectives/Build')
 local Water = require('Movement/Water')
 local Flying = require('Movement/Flying')
 local TankDeploys = require('TankDeploys')
+local VehicleRepair = require('Movement/VehicleRepair')
 
 local Bot = {}
-
-local function isFirestormMode()
-    local mode = tostring(Game:GetGameMode())
-    return mode == "DakarSquad0" or mode == "DakarDuo0" or mode == "DakarSolo0"
-end
-
--- Firestorm bots use the Dakar melee slot for the whole life. Keep shared
--- combat systems from selecting a rifle, launcher, grenade or gadget after
--- the spawn loadout has been applied.
-local function enforceFirestormMelee(action)
-    if not isFirestormMode() then
-        return
-    end
-    action.fire = false
-    action.zoom = false
-    action.reload = false
-    action.interact = false
-    action.throwGrenade = false
-    action.gadget1 = false
-    action.gadget2 = false
-    action.medPouch = false
-    action.selfRepair = false
-    action.countermeasure = false
-    action.toolbox = false
-    action.selectWeapon = 0
-end
 
 -- Within this many metres (flat) of its assigned downed teammate, a reviver keeps going with an enemy in view.
 local REVIVE_UNDER_FIRE_RANGE = 20.0
@@ -74,8 +49,7 @@ function Bot.new(player)
     self.deadTime = 0.0     -- seconds since its soldier died (or since it was created without one)
     self.downTime = 0.0     -- seconds its soldier has been downed (man-down), waiting for a revive
     -- What it is told to do: objective (the mode's objectives) / roam / goto (position) / stop.
-    self.behaviorOrder = Behavior.For(self.player.teamId).order
-    self.order = { kind = self.behaviorOrder }
+    self.order = { kind = Config.DefaultOrder }
     self.objective = nil    -- Objectives state (per life; a few draws are kept per bot)
     self:ResetLife()
     return self
@@ -102,9 +76,7 @@ function Bot:ResetLife()
     self.reviveStandWindow = nil
     self.planeGunner = nil
     self.calm = false
-    self.vehicleRoll = math.random()
-    self.vehicleChance = Behavior.For(self.player.teamId).vehicleChance
-    self.wantsVehicle = self.vehicleRoll < self.vehicleChance
+    self.wantsVehicle = math.random() < 0.35 -- (drawn once per life - Movement/Driving.lua)
     self.avoidVehicleId = nil
     self.roamGoal = nil
     self.roamTries = 0
@@ -134,12 +106,10 @@ function Bot:ForgetLevel()
     self.reviveIgnoreId, self.reviveIgnoreUntil = nil, nil
     self.build, self.idle, self.untrackedVehicle, self.shipBorneFrom, self.shipBorneAt, self._pendingSpawnBoat = nil, nil, nil, nil, nil, nil
     self.boatLandedAt, self.reviveStandWindow, self.planeGunner, self.loadoutNames = nil, nil, nil, nil
-    self.pendingLoadout, self.rulesMelee, self.meleeOnly = nil, nil, nil
     self.calm = false
     -- (Clear any developer-test overrides so a mid-test map change never leaves a bot locked.)
     self.passive, self.buildTest, self.vehicleTestDrive = nil, nil, nil
-    self.behaviorOrder = Behavior.For(self.player.teamId).order
-    self.order = { kind = self.behaviorOrder }
+    self.order = { kind = Config.DefaultOrder }
     -- (The old map's: its last inside spot, a deploy on a gone spawner, Final Stand / Outpost / squad / plane state.)
     self.bounds, self.tankDeploy, self.finalStand, self.outpostHold, self.squadLead, self.airborne = nil, nil, nil, nil, nil, nil
     self.spawnedOnLevel = nil
@@ -168,6 +138,9 @@ function Bot:OnKilled()
     local wasReleased = self.inputReleased == true
     local holdingFire = self:IsHoldingFire()
     Melee.Clear(self, true)
+    self.repairJob = nil
+    self.repairPhase, self.repairPhaseAt = nil, nil
+    self.repairHoldAt, self.repairLastTickAt = nil, nil
     self:ReleaseInput()
     local soldier = self:IsValid() and self.player.soldier or nil
     self.killedSoldier = soldier
@@ -227,6 +200,16 @@ function Bot:OrderGoal(transform, deltaTime)
         return Objectives.Think(self, transform, deltaTime)
     elseif order.kind == "goto" then
         return order.position
+    elseif order.kind == "repair" then
+        local target = order.entity
+        if target and target.isValid and Clock.now < (order.untilAt or 0) then
+            return target.transform.trans
+        end
+        self.repairJob = nil
+        self.repairPhase, self.repairPhaseAt = nil, nil
+        self.repairHoldAt, self.repairLastTickAt = nil, nil
+        self.order = { kind = Config.DefaultOrder }
+        return Objectives.Think(self, transform, deltaTime)
     elseif order.kind == "roam" then
         return self:RoamGoal(feet)
     end
@@ -267,19 +250,6 @@ function Bot:Update(deltaTime, soldier, alive)
         move.forward = 1.0
         self:ApplyInput()
         return
-    end
-    local profile = Behavior.For(self.player.teamId)
-    if self.behaviorOrder ~= profile.order then
-        self.behaviorOrder = profile.order
-        if self.order.kind ~= 'goto' then
-            self.order.kind = profile.order
-            self.roamGoal = nil
-            Navigator.Reset(self)
-        end
-    end
-    if self.vehicleChance ~= profile.vehicleChance and not self.player.inVehicle then
-        self.vehicleChance = profile.vehicleChance
-        self.wantsVehicle = self.vehicleRoll < self.vehicleChance
     end
     local start = Perf.Start()
     local transform = soldier.worldTransform
@@ -360,7 +330,7 @@ function Bot:Update(deltaTime, soldier, alive)
             if not r then
                 return false
             end
-            if not r.started and (r.position.x - feet.x) ^ 2 + (r.position.z - feet.z) ^ 2 >= (REVIVE_UNDER_FIRE_RANGE * (1 + 0.70 * profile.revive)) ^ 2 then
+            if not r.started and (r.position.x - feet.x) ^ 2 + (r.position.z - feet.z) ^ 2 >= REVIVE_UNDER_FIRE_RANGE ^ 2 then
                 r.stallFighting = (r.stallFighting or 0) + deltaTime -- (fighting, the teammate too far: Revive's stall reason)
                 return false
             end
@@ -388,8 +358,10 @@ function Bot:Update(deltaTime, soldier, alive)
         end,
     }
     -- A bot in a movement test (WindowTest) doesn't fight: it only walks its order.
+    -- (A repairer puts the tank first: no fighting, straight to it and straight back to repairing.)
+    local repairing = self.order and self.order.kind == "repair"
     local mode, combatGoal, sprint = "order", nil, false
-    if not self.passive then
+    if not self.passive and not repairing then
         mode, combatGoal, sprint = Combat.Update(self, deltaTime, soldier, transform, alive, goal, owner)
     else
         clearCombatInputState(self)
@@ -425,7 +397,7 @@ function Bot:Update(deltaTime, soldier, alive)
         -- Walking to a vehicle to drive or ride (Movement/Driving.lua).
         branch = "driving"
         Stats.Add("movingTicks")
-    elseif not self.passive and Supplies.SeekAmmo(self, soldier, transform, deltaTime) then
+    elseif not self.passive and not repairing and Supplies.SeekAmmo(self, soldier, transform, deltaTime) then
         -- Low on ammo: to a supplier (Supplies.lua).
         branch = "seek ammo"
         Stats.Add("movingTicks")
@@ -440,7 +412,69 @@ function Bot:Update(deltaTime, soldier, alive)
         Perf.Stop("objectiveMove", objectiveStart) -- (TEST PERF: inside "movement"; its navigation also in "navigator")
     elseif goal then
         branch = "order"
-        Navigator.NavigateTo(self, transform, goal, deltaTime, true)
+        if self.order.kind == "repair" then
+            local target = self.order.entity
+            if target and target.isValid then
+                local pos = target.transform.trans
+                local dx, dz = pos.x - feet.x, pos.z - feet.z
+                local d = math.sqrt(dx * dx + dz * dz)
+                if d < 4.0 then
+                    -- Beside the tank: aim at the hull and run the repair cycle - the primary is re-selected first,
+                    -- then one short T tap switches the tool out (T is a toggle), then the fire key is the torch.
+                    -- Every cycle starts from a known state, so the gun never fires at the tank.
+                    Steering.Face(self, transform, dx, dz, deltaTime)
+                    local targetPitch = math.atan2((pos.y + 1.2) - (feet.y + 1.6), math.max(d, 0.5))
+                    local step = 3.0 * deltaTime
+                    self.steer.viewPitch += math.clamp(targetPitch - self.steer.viewPitch, -step, step)
+                    self.move.forward, self.move.strafe, self.move.sprint = 0, 0, false
+                    local now = Clock.now
+                    if not self.repairPhase or now - (self.repairLastTickAt or 0) > 0.5 then
+                        self.repairPhase, self.repairPhaseAt = "holster", now -- (back after a fight: gun in hand first)
+                    end
+                    self.repairLastTickAt = now
+                    local phase, t = self.repairPhase, now - self.repairPhaseAt
+                    if phase == "holster" then
+                        self.action.selectWeapon = 1 -- the primary (tool away)
+                        if t >= 0.4 then
+                            self.repairPhase, self.repairPhaseAt = "equip", now
+                            phase, t = "equip", 0
+                        end
+                    end
+                    if phase == "equip" then
+                        self.action.toolbox = t < 0.15 -- one short tap switches the tool out
+                        if t >= 0.8 then
+                            self.repairPhase, self.repairPhaseAt = "torch", now
+                            phase, t = "torch", 0
+                        end
+                    end
+                    if phase == "torch" then
+                        self.action.fire = true
+                        if t >= 5.0 then
+                            self.repairPhase, self.repairPhaseAt = "holster", now
+                        end
+                    end
+                    Stats.Add("repairCallHoldTicks")
+                    branch = "repair hold"
+                    local frac = VehicleRepair.HealthFraction(target)
+                    if frac and frac >= 0.995 then
+                        self.repairPhase, self.repairPhaseAt = nil, nil
+                        self.repairHoldAt, self.repairLastTickAt = nil, nil
+                        self.order = { kind = Config.DefaultOrder }
+                        self.repairJob = nil
+                    end
+                else
+                    self.repairLastTickAt = Clock.now
+                    Navigator.NavigateTo(self, transform, goal, deltaTime, true)
+                end
+            else
+                self.repairPhase, self.repairPhaseAt = nil, nil
+                self.repairHoldAt, self.repairLastTickAt = nil, nil
+                self.order = { kind = Config.DefaultOrder }
+                self.repairJob = nil
+            end
+        else
+            Navigator.NavigateTo(self, transform, goal, deltaTime, true)
+        end
         Stats.Add("movingTicks")
     else
         branch = "nothing"
@@ -478,7 +512,6 @@ function Bot:Update(deltaTime, soldier, alive)
     start = Perf.Start()
     Combat.AfterMovement(self, soldier, deltaTime)
     Melee.ApplyInputLock(self, false)
-    enforceFirestormMelee(self.action)
     self:ApplyPose(soldier, deltaTime)
     self:ApplyInput()
     Perf.Stop("inputPose", start)

@@ -2,7 +2,6 @@
 -- wait for spawner.vehicleReady, SpawnInVehicle, then Driving/Flying adopts it. Up to TANKS_PER_TEAM bot tanks a team.
 -- A spawner that refuses a team is skipped for that team for 60 s; with nothing to deploy, the team pauses 20 s.
 
-local Behavior = require('Behavior')
 local Clock = require('Clock')
 local Log = require('Log')
 local Stats = require('Stats')
@@ -11,8 +10,6 @@ local Vehicles = require('Vehicles')
 local Driving = require('Movement/Driving')
 local Flying = require('Movement/Flying')
 local TankGun = require('Combat/TankGun')
-local ServerRules = require('ServerRules')
-local Loadout = require('Loadout')
 
 local TankDeploys = {}
 
@@ -306,18 +303,13 @@ local function allowed(name)
     return true
 end
 
-local function selectKit(bot, kits, class)
-    local rules = ServerRules.Get()
-    if not ServerRules.KitAllowed(rules, class) then
-        return nil
-    end
+local function selectKit(bot, kits)
     for _, name in ipairs(kits) do
         local container = ResourceManager:SearchForDataContainer(name)
         if container then
             local kit = VeniceSoldierCustomizationAsset(container)
-            local plan = Loadout.Build(kit, class, false, rules)
-            if plan and bot.player:SelectUnlockAssets(kit, {}, {}) then
-                return kit, plan
+            if bot.player:SelectUnlockAssets(kit, {}, {}) then
+                return kit
             end
         end
     end
@@ -346,11 +338,6 @@ function TankDeploys.Update(deltaTime)
     rescan(deltaTime)
 end
 
-local function tankLimit(team)
-    local use = Behavior.For(team).vehicle
-    return TANKS_PER_TEAM + math.round(use * (use > 0 and 2 or TANKS_PER_TEAM))
-end
-
 -- Whether this respawning bot should deploy a tank now. isBot(player): one of ours.
 function TankDeploys.Wanted(bot, isBot)
     local team = bot.player.teamId
@@ -365,14 +352,9 @@ function TankDeploys.Wanted(bot, isBot)
         Stats.Add("tankDeploysFirstSpawnWait")
         return false
     end
-    -- Fewer voluntary HQ deployments at low utilization. Do not cancel a deployment in flight.
-    local use = Behavior.For(team).vehicle
-    if use < 0 and math.random() >= 1 + use then
-        return false
-    end
     isBotFn = isBot -- Begin checks the tank count again.
     return #spawners > 0 and (pauseUntil[team] or 0) < Clock.now
-        and (botTanks(team, isBot) < tankLimit(team) or (isBot ~= nil and planesOpenFor(team, nil)))
+        and (botTanks(team, isBot) < TANKS_PER_TEAM or (isBot ~= nil and planesOpenFor(team, nil)))
 end
 
 -- Starts a tank deploy for a dead bot: the tanker kit, a spawner and a bundle. True when one is under way
@@ -381,7 +363,7 @@ function TankDeploys.Begin(bot)
     local player = bot.player
     local team = player.teamId
     local isBot = isBotFn
-    local tanksOpen = not isBot or botTanks(team, isBot) < tankLimit(team)
+    local tanksOpen = not isBot or botTanks(team, isBot) < TANKS_PER_TEAM
     local planesOpen = isBot ~= nil and planesOpenFor(team, nil)
     local kind = planesOpen and (not tanksOpen or math.random() < 0.5) and "plane" or "tank"
     local options, skipped = collect(team, kind, player.id)
@@ -495,7 +477,7 @@ function start(bot, kind, options, skipped)
         Log.Limited("tank deploy none", string.format("tank deploys: no spawner open to team %d for a %s - %s", team, kind, table.concat(skipped, ", ")))
         return false
     end
-    local kit, plan = selectKit(bot, kind == "plane" and PILOT_KITS or TANKER_KITS, kind == "plane" and "Pilot" or "Tanker")
+    local kit = selectKit(bot, kind == "plane" and PILOT_KITS or TANKER_KITS)
     if not kit then
         Log.Limited("tank no kit", string.format("tank deploys: no %s kit accepted for team %d", kind == "plane" and "pilot" or "tanker", team))
         return false
@@ -515,8 +497,7 @@ function start(bot, kind, options, skipped)
                 refused[key] = Clock.now + 60
             end
             local isAA = kind == "tank" and isAATankBundle(bundle)
-            bot.tankDeploy = { spawner = option.spawner, bundle = bundle, key = option.key, waited = 0.0, kind = kind, isAA = isAA,
-                loadout = plan }
+            bot.tankDeploy = { spawner = option.spawner, bundle = bundle, key = option.key, waited = 0.0, kind = kind, isAA = isAA }
             pending[bot] = kind
             if isAA then
                 pendingAA[bot] = true
@@ -594,23 +575,6 @@ function TankDeploys.Continue(bot, deltaTime)
         deploy.waited = 0.0
         return false
     end
-    -- A round can change while the vehicle bundle is loading. Recheck applied rules before creating its crew.
-    local rules = ServerRules.Get()
-    local plan = deploy.loadout
-    if not ServerRules.KitAllowed(rules, plan.class) then
-        player:CancelVehicleSpawn(deploy.spawner)
-        finish(bot)
-        return false
-    end
-    if plan.snapshot.revision ~= rules.revision then
-        plan = Loadout.Build(plan.kit, plan.class, false, rules)
-        if not plan then
-            player:CancelVehicleSpawn(deploy.spawner)
-            finish(bot)
-            return false
-        end
-        deploy.loadout = plan
-    end
     local result, unlocks = player:SpawnInVehicle(deploy.spawner, deploy.bundle, planeWeapons(deploy.bundle))
     local vehicle = result == 0 and player.vehicle
     Log.Limited("tank deploy", string.format("%s: %s on team %d after %.1f s (%d loadout unlocks) -> result %d%s", bot.name, short,
@@ -648,13 +612,13 @@ function TankDeploys.Continue(bot, deltaTime)
             near and string.format("%s %.1f m away (crew team %s)", (near.type or "?"):match("[^/]+$") or "?", nearD, tostring(near.crewTeam)) or "none",
             soldierD, within5))
     end
-    if not vehicle or not player.soldier then
+    if not vehicle then
         finish(bot)
         Stats.Add("tankDeploysFailed")
         pauseUntil[player.teamId] = Clock.now + 20
         return false
     end
-    Loadout.Apply(bot, player.soldier, deploy.loadout)
+    bot.loadoutNames = nil
     bot.shipBorneAt = nil
     bot:ResetLife()
     Vehicles.Track(vehicle)

@@ -2,13 +2,13 @@
 -- both sides go to the nearest live objective inside their combat area. Arming / defusing is the game's own
 -- interaction: stand within reach, face it, hold interact for the data's HoldToInteractTime.
 
-local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
 local Steering = require('../Movement/Steering')
 local Navigator = require('../Movement/Navigator')
 local Routes = require('../Movement/Routes')
+local RoutePoints = require('../Movement/RoutePoints')
 local Perception = require('../Combat/Perception')
 local Water = require('../Movement/Water')
 local Grenades = require('../Combat/Grenades')
@@ -58,7 +58,8 @@ local function routesForLevel()
             return true
         end
     end
-    return false
+    -- The owner's own recorded routes (and the built-in ones) for this level and mode: the fallback on any map.
+    return #RoutePoints.Level() > 0
 end
 -- Outer guard spots taken: { x, z, untilAt }, the newest 64.
 local outerSpots = {}
@@ -91,7 +92,7 @@ function Rush.NewState()
         ringTime = 0.0,
         next = nil, nextTimer = 0.0, nextLogged = nil,
         -- This life: aggressive attacker (no new cover while pushing), and whether its push was logged.
-        aggressionRoll = math.random(),
+        aggressive = math.random() < AGGRESSIVE_ATTACKER_RATIO,
         pushLogged = false,
     }
 end
@@ -108,10 +109,6 @@ end
 -- While fighting, a defender keeps moving to its own armed objective (over 2 m away) instead of holding position, or it
 -- never gets to defuse. True when it set a move this tick. bot.objective.rush.push: { request, path, goal, repath }.
 local PUSH_RANGE = 120.0
-
-function Rush.ResponseRange(team)
-    return PUSH_RANGE * (1 + 0.35 * Behavior.For(team).defense)
-end
 
 -- Walks at point with forward / strafe against the body's facing, the view left on the fight. False when there's
 -- nowhere to step (on it, no facing, water ahead).
@@ -137,7 +134,7 @@ end
 function Rush.PushWhileFighting(bot, transform, deltaTime)
     local feet = transform.trans
     local team = bot.player.teamId
-    local armed = Mcoms.NearestArmedOwn(team, feet, Rush.ResponseRange(team))
+    local armed = Mcoms.NearestArmedOwn(team, feet, PUSH_RANGE)
     if not armed or flat(armed.position, feet) <= 2 then
         Rush.StopPushing(bot)
         return false
@@ -666,7 +663,7 @@ end
 
 function Rush.IsAggressiveAttacker(bot)
     local rush = bot.objective and bot.objective.rush
-    return rush ~= nil and rush.aggressionRoll < AGGRESSIVE_ATTACKER_RATIO + 0.45 * Behavior.For(bot.player.teamId).attack
+    return rush ~= nil and rush.aggressive == true
 end
 
 -- While fighting, an attacker keeps walking to its MCOM, aiming and firing (Rush.PushTo); stops within ARM_COMMIT_RANGE.
@@ -682,11 +679,11 @@ function Rush.AttackerPush(bot, transform, deltaTime)
         return false
     end
     local state = bot.objective.rush
-    Stats.Add(Rush.IsAggressiveAttacker(bot) and "attackerPushTicksAggressive" or "attackerPushTicks")
+    Stats.Add(state.aggressive and "attackerPushTicksAggressive" or "attackerPushTicks")
     if not state.pushLogged then
         state.pushLogged = true
         Log.Limited("attacker push", string.format("%s (%s) pushes on to the MCOM at [%.0f, %.0f] %.0f m away while fighting", bot.name,
-            Rush.IsAggressiveAttacker(bot) and "aggressive" or "normal", target.position.x, target.position.z, flat(target.position, feet)))
+            state.aggressive and "aggressive" or "normal", target.position.x, target.position.z, flat(target.position, feet)))
     end
     return true
 end
@@ -701,7 +698,7 @@ function Rush.Commit(bot, transform, enemy)
     local armed = Mcoms.NearestArmedOwn(team, feet, 25)
     local armedDistance = armed and flat(armed.position, feet) or math.huge
     -- It fights on the move to it (Rush.PushWhileFighting); within 6 m it goes for the button whatever the enemy does.
-    local defuseRush = armed ~= nil and armedDistance <= 6 + 3 * Behavior.For(team).defense
+    local defuseRush = armed ~= nil and armedDistance <= 6
     -- Attackers fighting: how far from the nearest objective they can arm (with the walking ticks in Rush.Update).
     local attackerTeam = Mcoms.Teams()
     local nearest = math.huge
@@ -744,7 +741,7 @@ end
 function Rush.DefuseFirst(bot, transform, deltaTime, alive)
     local feet = transform.trans
     local team = bot.player.teamId
-    local armed = Mcoms.NearestArmedOwn(team, feet, Rush.ResponseRange(team))
+    local armed = Mcoms.NearestArmedOwn(team, feet, 120)
     if not armed then
         return false
     end

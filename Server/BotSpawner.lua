@@ -1,7 +1,6 @@
 -- Gives a bot a kit, a random look and a random loadout, and spawns it (SelectUnlockAssets, CreateSoldier +
 -- SpawnSoldierAt). Weapons go through soldier:ApplyCustomization right after the spawn, or the gun has no model.
 
-local Behavior = require('Behavior')
 local Config = require('../Shared/Config')
 local Log = require('Log')
 local Stats = require('Stats')
@@ -19,8 +18,6 @@ local Water = require('Movement/Water')
 local Navigator = require('Movement/Navigator')
 local Flying = require('Movement/Flying')
 local Driving = require('Movement/Driving')
-local ServerRules = require('ServerRules')
-local Loadout = require('Loadout')
 
 local onLand = Water.OnLand
 
@@ -212,66 +209,6 @@ end
 
 local BotSpawner = {}
 
-local FIRESTORM_MELEE_SLOT = 7 -- WeaponSlot_7
-
--- Firestorm has a separate pre-round hangar. A bot PlayerManager slot is not a
--- deployed player there, so use a loaded human's live soldier as the deployment
--- anchor as soon as the human is present in the hangar.
-local function isFirestormMode()
-    local mode = tostring(Game:GetGameMode())
-    return mode == "DakarSquad0" or mode == "DakarDuo0" or mode == "DakarSolo0"
-end
-
-local function firestormDeploymentReady()
-    if not isFirestormMode() then
-        return false
-    end
-    for _, candidate in ipairs(PlayerManager:GetPlayers()) do
-        if candidate.onlineId ~= 0 and (candidate.isSpawnAllowed
-            or (candidate.soldier and candidate.soldier.isAlive)) then
-            return true
-        end
-    end
-    return false
-end
-
-local function firestormPlayerTransform(player)
-    if not isFirestormMode() then
-        return nil
-    end
-    local anchor
-    for _, candidate in ipairs(PlayerManager:GetPlayers()) do
-        if candidate ~= player and candidate.onlineId ~= 0 and candidate.soldier and candidate.soldier.isAlive then
-            anchor = candidate.soldier.worldTransform
-            break
-        end
-    end
-    if not anchor or not anchor.trans then
-        return nil
-    end
-
-    -- Spread bots around the human in deterministic rings. Firestorm's
-    -- hangar is a staging area, so combat-area and navmesh checks used by the
-    -- normal in-round spawns must not reject these positions.
-    local slot = math.max(0, tonumber(player.id) or 0)
-    local ring = math.floor(slot / 8) % 8
-    local index = slot % 8
-    local radius = 3.0 + ring * 2.0
-    local angle = index * 0.785398 + ring * 0.23
-    local at = anchor.trans
-    local position = vector.create(at.x + math.cos(angle) * radius, at.y, at.z + math.sin(angle) * radius)
-    return {
-        right = anchor.right,
-        up = anchor.up,
-        forward = anchor.forward,
-        trans = position,
-    }
-end
-
-function BotSpawner.FirestormDeploymentReady()
-    return firestormDeploymentReady()
-end
-
 -- What a spawn spot's rays stop on (Steering's obstacle flags): the world, not soldiers.
 local OBSTACLE_FLAGS = bit32.bor(RayCastFlags.CheckDetailMesh, RayCastFlags.DontCheckWater, RayCastFlags.DontCheckRagdoll,
     RayCastFlags.DontCheckCharacter, RayCastFlags.DontCheckPhantoms)
@@ -298,7 +235,6 @@ local pointsCache, spawnersCache = {}, {}
 local basePoints, basePointCount = {}, -1 -- (noteBasePoints below)
 
 function BotSpawner.OnLevelLoaded()
-    ServerRules.Reset()
     teamSides = {}
     pointsCache, spawnersCache = {}, {}
     basePoints, basePointCount = {}, -1
@@ -307,18 +243,13 @@ function BotSpawner.OnLevelLoaded()
     refusedBeacons = {}
 end
 
--- The loaded kits as { side, class, name, kit }.
+-- The loaded kits as { side, class, kit }.
 local function loadedKits()
     local kits = {}
     for _, entry in ipairs(KIT_NAMES) do
         local container = ResourceManager:SearchForDataContainer(entry.name)
         if container then
-            table.insert(kits, {
-                side = entry.side,
-                class = entry.class,
-                name = entry.name,
-                kit = VeniceSoldierCustomizationAsset(container)
-            })
+            table.insert(kits, { side = entry.side, class = entry.class, kit = VeniceSoldierCustomizationAsset(container) })
         end
     end
     return kits
@@ -362,15 +293,125 @@ local function randomLook(kit, seed)
     return visual
 end
 
+local MELEE_SLOT = 7 -- WeaponSlot_7 (melee weapon, skipped by default Config.LoadoutSlots)
+
+-- A random loadout from the kit's WeaponTable: one weapon per Config.LoadoutSlots slot, skipping leftover assets
+-- (Z_Obsolete, BF1_) and "No..." placeholders. Returns the CustomizeSoldierData, a "slot:name" summary and the names.
+local function randomLoadout(kit, class)
+    local customization = CustomizeSoldierData()
+    customization.activeSlot = WeaponSlot.WeaponSlot_0
+    local parts = kit.WeaponTable and kit.WeaponTable.UnlockParts or {}
+    local summary = {}
+    local names = {} -- kit slot -> the asset's name
+    for _, slot in ipairs(Config.LoadoutSlots) do
+        local part = parts[slot + 1]
+        local options = {}
+        for _, unlock in ipairs(part and part.SelectableUnlocks or {}) do
+            if unlock:Is("SoldierWeaponUnlockAsset") then
+                local weapon = SoldierWeaponUnlockAsset(unlock)
+                local name = tostring(weapon.Name)
+                if not name:find("Z_Obsolete", 1, true) and not name:find("/BF1_", 1, true)
+                    and not (name:match("[^/]+$") or ""):find("^No") then
+                    table.insert(options, weapon)
+                end
+            end
+        end
+        -- (A slot with only "No..." entries is left alone.)
+        if #options > 0 then
+            -- (Not the anti-air launcher when the kit offers another: bots need launchers against armour.)
+            if slot == 2 then
+                local notAir = {}
+                for _, weapon in ipairs(options) do
+                    if not tostring(weapon.Name):find("AntiAir", 1, true) then
+                        table.insert(notAir, weapon)
+                    end
+                end
+                if #notAir > 0 then
+                    options = notAir
+                end
+            end
+            local pick = options[math.random(#options)]
+            -- Slot 5: one assault / support deploy in three takes the AT mine, another assault one in three the lunge
+            -- mine, and two scouts in three the spawn beacon (a plain random pick gave almost no mine carriers).
+            if slot == 5 then
+                local roll = math.random(0, 2)
+                local prefer = (class == "Assault" or class == "Support") and roll == 0 and "AntiTank_Mine"
+                    or class == "Assault" and roll == 1 and "LungeMine"
+                    or class == "Recon" and roll ~= 2 and "SpawnBeacon" or nil
+                if prefer then
+                    local preferred = {}
+                    for _, weapon in ipairs(options) do
+                        if tostring(weapon.Name):find(prefer, 1, true) then
+                            table.insert(preferred, weapon)
+                        end
+                    end
+                    if #preferred > 0 then
+                        pick = preferred[math.random(#preferred)]
+                    end
+                end
+            end
+            local entry = UnlockWeaponAndSlot()
+            entry.slot = slot
+            entry.weapon = pick
+            customization.weapons:add(entry)
+            names[slot] = tostring(entry.weapon.Name)
+            table.insert(summary, slot .. ":" .. (names[slot]:match("[^/]+$") or "?"))
+        end
+    end
+    -- The kit's fixed items (parts with a single choice): the medic's syringe (without it the game refuses a medic
+    -- revive), the squad leader radio, the MCOM arming satchel. Also pick a slot 7 melee weapon when the kit exposes
+    -- selectable melee unlocks (Config.LoadoutSlots skips slot 7 by default).
+    local chosen = {}
+    for _, slot in ipairs(Config.LoadoutSlots) do
+        chosen[slot] = true
+    end
+    for index, part in ipairs(parts) do
+        local slot = index - 1
+        local unlocks = part.SelectableUnlocks or {}
+        if not chosen[slot] and #unlocks == 1 and unlocks[1]:Is("SoldierWeaponUnlockAsset") then
+            local entry = UnlockWeaponAndSlot()
+            entry.slot = slot
+            entry.weapon = SoldierWeaponUnlockAsset(unlocks[1])
+            customization.weapons:add(entry)
+            names[slot] = tostring(entry.weapon.Name)
+            table.insert(summary, slot .. ":" .. (names[slot]:match("[^/]+$") or "?"))
+        elseif not chosen[slot] and slot == MELEE_SLOT and #unlocks > 1 then
+            local meleeOptions = {}
+            for _, unlock in ipairs(unlocks) do
+                if unlock:Is("SoldierWeaponUnlockAsset") then
+                    local weapon = SoldierWeaponUnlockAsset(unlock)
+                    local rawName = weapon.Name
+                    local name = type(rawName) == "string" and rawName or ""
+                    local leaf = name:match("[^/]+$") or ""
+                    if name ~= "" and name ~= "?" and leaf ~= "" and leaf ~= "?"
+                        and not name:find("Z_Obsolete", 1, true) and not name:find("/BF1_", 1, true)
+                        and not leaf:find("^No") then
+                        table.insert(meleeOptions, weapon)
+                    end
+                end
+            end
+            if #meleeOptions > 0 then
+                local entry = UnlockWeaponAndSlot()
+                entry.slot = slot
+                entry.weapon = meleeOptions[math.random(#meleeOptions)]
+                customization.weapons:add(entry)
+                names[slot] = tostring(entry.weapon.Name)
+                table.insert(summary, slot .. ":" .. (names[slot]:match("[^/]+$") or "?"))
+            end
+        end
+    end
+    return customization, table.concat(summary, " "), names
+end
+
 -- Balanced class mix: target shares of the team's infantry, humans included.
 local CLASSES = { "Assault", "Medic", "Support", "Recon" }
 local CLASS_TARGETS = { Assault = 0.35, Medic = 0.25, Support = 0.25, Recon = 0.15 }
 local ARMOUR_CLASS_TARGETS = { Assault = 0.50, Medic = 0.22, Support = 0.20, Recon = 0.08 }
 
--- The class of a player's kit by its name, or nil (tanker, pilot, no kit). selectedKit is a plain DataContainer.
+-- The class of a player's kit by its name, or nil (tanker, pilot, no kit). selectedKit is a plain DataContainer: Name
+-- reads only through the asset cast.
 local function kitClassOf(kit)
-    local name = kit and kit:Is("VeniceSoldierCustomizationAsset")
-        and ServerRules.AssetName(VeniceSoldierCustomizationAsset(kit)) or ""
+    local name = kit and kit:Is("VeniceSoldierCustomizationAsset") and tostring(VeniceSoldierCustomizationAsset(kit).Name) or ""
     for _, class in ipairs(CLASSES) do
         if name:find(class, 1, true) then
             return class
@@ -400,11 +441,6 @@ local function classesByNeed(player)
             break
         end
     end
-    local anti = Behavior.For(player.teamId).antitank
-    if targets == ARMOUR_CLASS_TARGETS and anti ~= 0 then
-        targets = { Assault = 0.50 + anti * 0.18, Medic = 0.22 - anti * 0.06,
-            Support = 0.20 - anti * 0.07, Recon = 0.08 - anti * 0.05 }
-    end
     local order = {}
     for _, class in ipairs(CLASSES) do
         table.insert(order, { class = class, need = targets[class] - (counts[class] or 0) / (total + 1) + math.random() * 0.08 })
@@ -418,11 +454,6 @@ end
 -- Selects a kit with a random look: a variant of the class the team needs most, else any class; once a team's side is
 -- known, the other side's kits are skipped (they're refused). True when one was accepted.
 function BotSpawner.SelectKit(bot)
-    bot.pendingLoadout = nil
-    local rules = ServerRules.Get()
-    if not rules then
-        return false
-    end
     local player = bot.player
     local kits = loadedKits()
     local side = teamSides[player.teamId]
@@ -431,30 +462,16 @@ function BotSpawner.SelectKit(bot)
     local function try(class)
         local variants = {}
         for _, entry in ipairs(kits) do
-            if (not class or entry.class == class) and (not side or entry.side == side)
-                and ServerRules.KitAllowed(rules, entry.class) then
+            if (not class or entry.class == class) and (not side or entry.side == side) then
                 table.insert(variants, entry)
-            end
-        end
-        if isFirestormMode() then
-            local dakar = {}
-            for _, entry in ipairs(variants) do
-                if entry.name:find("_Dakar", 1, true) then
-                    table.insert(dakar, entry)
-                end
-            end
-            if #dakar > 0 then
-                variants = dakar
             end
         end
         while #variants > 0 do
             local entry = table.remove(variants, math.random(#variants))
-            local plan = Loadout.Build(entry.kit, entry.class, isFirestormMode(), rules)
-            if plan and player:SelectUnlockAssets(entry.kit, randomLook(entry.kit, bot.lookSeed), {}) then
+            if player:SelectUnlockAssets(entry.kit, randomLook(entry.kit, bot.lookSeed), {}) then
                 teamSides[player.teamId] = entry.side
                 bot.kit = entry.kit
                 bot.kitClass = entry.class -- "Assault" / "Medic" / "Support" / "Recon"
-                bot.pendingLoadout = plan
                 return true
             end
         end
@@ -1165,7 +1182,7 @@ local function spawnTransform(bot)
             end
         end
     end
-    local baseChance = Behavior.For(teamId).spawn
+    local baseChance = Config.SquadSpawnChance or 0.0
     local beaconTried = false
     if shipBorne and not firstSectorDefender and player.squadId ~= 0 then
         local transform, mate = besideTeammate(player, true, nil, hqs, personalTargets, nil, nil, triedMates, probeBudget)
@@ -1268,16 +1285,13 @@ local function spawnTransform(bot)
                     point, result = backupPoint, 0
                 end
             end
-            if result == 0 and player.soldier then
+            if result == 0 then
                 Stats.Add("spawnsOnFlag")
                 if #personalTargets > 0 then
                     Stats.Add("frontlineFlagSpawns")
                 end
                 return nil, "flag " .. point.name .. " (the flag's own spawn point)", true,
                     hasOrderTarget and { orderTarget = true } or nil, personalTargets
-            end
-            if result == 0 then
-                Log.Limited("native flag empty", string.format("%s: native flag spawn returned success but no soldier was attached", bot.name))
             end
             Stats.Add("nativeFlagSpawnRefused")
             Log.Limited("native flag refused", string.format("%s: native flag spawn at %s -> result %d - placing near the flag instead",
@@ -1329,7 +1343,7 @@ local function spawnTransform(bot)
         if result ~= 0 then
             result = nativeSpawn(player, safePoints)
         end
-        if result == 0 and player.soldier then
+        if result == 0 then
             if shipBorne then
                 local boatV, boatSeat = Driving.PickSpawnBoat(teamId)
                 if boatV and boatSeat ~= nil then
@@ -1340,25 +1354,10 @@ local function spawnTransform(bot)
             return nil, teamSpawn and "a team spawner (no capture point)" or "a team spawn point", true,
                 hasOrderTarget and { orderTarget = true } or nil, personalTargets
         end
-        if result == 0 then
-            Log.Limited("native empty", string.format("%s: native spawn returned success but no soldier was attached", bot.name))
-        end
         Stats.Add("nativeSpawnRefused")
         Log.Limited("native refused", string.format("%s: no team spawn point took the spawn (%d point(s), last result %d)",
             bot.name, #points, result))
-        if isFirestormMode() then
-            local transform = firestormPlayerTransform(player)
-            if transform then
-                return transform, "beside a living Firestorm player", false, nil, personalTargets
-            end
-        end
         return nil
-    end
-    if isFirestormMode() then
-        local transform = firestormPlayerTransform(player)
-        if transform then
-            return transform, "beside a living Firestorm player", false, nil, personalTargets
-        end
     end
     Log.Limited("no spawn spots team " .. teamId, string.format("team %d: no usable spawn spot among %d capture point(s): %s", teamId,
         #why, #why > 0 and table.concat(why, "; ") or "none found"))
@@ -1483,9 +1482,9 @@ function BotSpawner.SpawnSteps(bot)
         end
         mark = step("spawnCreate", mark)
     end
-    local plan = bot.pendingLoadout
-    Loadout.Apply(bot, bot.player.soldier, plan)
-    bot.pendingLoadout = nil
+    local loadout, summary, names = randomLoadout(bot.kit, bot.kitClass)
+    bot.player.soldier:ApplyCustomization(loadout)
+    bot.loadoutNames = names
     mark = step("spawnLoadout", mark)
     bot:ResetLife()
     local pendingBoat = bot._pendingSpawnBoat
@@ -1513,7 +1512,7 @@ function BotSpawner.SpawnSteps(bot)
     end
     Stats.Add("spawnClass_team" .. bot.player.teamId .. "_" .. tostring(bot.kitClass))
     Log.Limited("spawned", string.format("%s spawned on team %d at %s [%.1f, %.1f, %.1f] as %s with [%s]", bot.name,
-        bot.player.teamId, where, at.x, at.y, at.z, tostring(bot.kit.KitId), plan.summary))
+        bot.player.teamId, where, at.x, at.y, at.z, tostring(bot.kit.KitId), summary))
     return true
 end
 

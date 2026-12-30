@@ -1,6 +1,1 @@
-{
-    "Name": "Tonga-Bots",
-    "Version": "0.1.1",
-    "ServerFiles": ["Server/init.lua"],
-    "ClientFiles": []
-}
+{"ClientFiles":[],"Name":"Tonga-Bots","ServerFiles":["Server/init.lua"],"Version":"0.1.1","marne":{"algorithm":"Ed25519","keyId":"6280a9225a0852d68fb2587c9024b827","modId":"b785eb40-5a45-46d1-b121-7d1461fabd45","signature":"iSKrrgh4-Np1K584W3qrw-Qtoq_OwmCtnVsoiUg3ZPdiKGs6lWezI4C9gu2XGJ11Da_7fzLS2vv-nOHzDUj7BQ","signedAt":"2026-12-24T21:28:08Z","slug":"tonga-bots-2fcb4d","type":"marne-mod-signature/v1","url":"https://mods.marne.io/mods/tonga-bots-2fcb4d"},"url":"https://mods.marne.io/mods/tonga-bots-2fcb4d"}

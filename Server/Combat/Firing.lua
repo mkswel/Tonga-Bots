@@ -3,7 +3,6 @@
 -- A gun is automatic once seen in automatic fire (its data's fire logic can be the alternate mode). Also: the pitch
 -- trim, the recoil cut and every round handed to the shot tracer.
 
-local Behavior = require('../Behavior')
 local Clock = require('../Clock')
 local ShotTracer = require('ShotTracer')
 local Log = require('../Log')
@@ -15,11 +14,6 @@ local Melee = require('Melee')
 local BadGoals = require('../Movement/BadGoals')
 
 local Firing = {}
-
-local function isFirestormMode()
-    local mode = tostring(Game:GetGameMode())
-    return mode == "DakarSquad0" or mode == "DakarDuo0" or mode == "DakarSolo0"
-end
 
 local REPORT_SHOTS = 300 -- a "real bullets" hit-rate line every this many shots (cumulative)
 local SEMI_PAUSE_MIN = 0.12 -- s minimum re-aim pause between semi / bolt shots
@@ -90,7 +84,7 @@ local function noteShots(bot, combat, action, live, info, target, distance, shot
     -- (The aim error in effect for these rounds is the one drawn after the last shot - traced before the new draw.)
     ShotTracer.Record(bot, target, distance, shots, combat.burstShotIndex == shots, gun, combat.bulletSpeed,
         combat.bulletGravity, math.sqrt(combat.aimErrorYaw ^ 2 + combat.aimErrorPitch ^ 2) * distance, combat.movedLastTick)
-    local addedError = Aiming.DrawShotError(combat, automatic, distance, Behavior.For(bot.player.teamId))
+    local addedError = Aiming.DrawShotError(combat, automatic, distance)
     nearMiss(target, shots, getBot)
 
     local before = Stats.Get("shots")
@@ -112,24 +106,21 @@ end
 -- Fires at target for this tick. aim: Aiming.Aim's result; live / info: Weapon.Live / Weapon.Info of the gun in hand.
 -- getBot: player -> Bot (near misses on bot targets).
 function Firing.Update(bot, combat, action, soldier, target, aim, live, info, deltaTime, getBot)
-    local profile = Behavior.For(bot.player.teamId)
     local distance = aim.distance
     local onTarget = Aiming.OnTarget(bot, aim)
 
     -- A newly seen enemy: react first (0.25-0.6 s, longer far away), then the aim settles over time.
     if combat.engagedId ~= target.id then
         combat.engagedId = target.id
-        -- Cover preference combines the user's slider with the selected combat temperament.
-        local temperamentCover = combat.temperament == "suppressor" and 1.25 or combat.temperament == "rusher" and 0.75 or 1.0
-        local baseCover = combat.temperament == "suppressor" and 0.75 or combat.temperament == "rusher" and 0.45 or 0.6
-        local coverChance = math.clamp(baseCover + 0.38 * profile.cover * temperamentCover, 0, 0.99)
+        -- A new fight at 20-70 m: 6 in 10 get behind cover first (picked up by Cover's next search); suppressors 3 in 4,
+        -- rushers 4.5 in 10.
+        local coverChance = combat.temperament == "suppressor" and 0.75 or combat.temperament == "rusher" and 0.45 or 0.6
         combat.engageCover = not bot.cover.active and distance > 20 and distance < 70 and math.random() < coverChance
         -- Faster up close: 0.20-0.35 s within 8 m, blending into the far timing by 24 m (automatics kill in
         -- 0.25-0.55 s up close).
         local u = math.random()
         local near = math.clamp((distance - 8) / 16, 0, 1)
-        combat.reactionTimer = ((0.20 + u * 0.15) * (1 - near) + (0.25 + u * 0.35 + distance * 0.004) * near) *
-            (combat.pace or 1.0) * profile.reactionScale
+        combat.reactionTimer = ((0.20 + u * 0.15) * (1 - near) + (0.25 + u * 0.35 + distance * 0.004) * near) * (combat.pace or 1.0)
         combat.settleTime = 0
         combat.burstShotsLeft = 0
         combat.burstShotIndex = 0
@@ -140,7 +131,7 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         local liveSlot = live ~= nil and live.slot or nil
         local engageAutomatic = (liveSlot == combat.gunSlot and combat.gunAutomatic)
             or (live ~= nil and live.state == Weapon.STATE_AUTOMATIC_FIRE)
-        Aiming.DrawShotError(combat, engageAutomatic, distance, profile)
+        Aiming.DrawShotError(combat, engageAutomatic, distance)
         combat.aimErrorYaw = combat.aimErrorTargetYaw
         combat.aimErrorPitch = combat.aimErrorTargetPitch
         Stats.Add("targetsAcquired")
@@ -178,7 +169,7 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
     -- Raising the sights takes a moment: count only time elapsed after zoom was already output on the prior tick.
     combat.zoomHeld = (action.zoom and wasZoomed) and (combat.zoomHeld + deltaTime) or 0
     combat.zoomActive = action.zoom == true
-    local sightsReady = not action.zoom or combat.zoomHeld >= 0.25 * profile.reactionScale
+    local sightsReady = not action.zoom or combat.zoomHeld >= 0.25
 
     -- Once per life, on the first on-target tick: the primary's muzzle speed, gravity and falloff end, used all life
     -- for lead, hold-over and effective range (sidearm in hand or not).
@@ -222,20 +213,6 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         end
     end
 
-    if isFirestormMode() then
-        action.fire = false
-        action.zoom = false
-        action.reload = false
-        action.throwGrenade = false
-        action.gadget1 = false
-        action.gadget2 = false
-        action.medPouch = false
-        action.selectWeapon = 0
-        if onTarget then
-            Melee.TryFirestormAttack(bot, combat, action, soldier, target, aim, live)
-        end
-        return
-    end
     if not onTarget then
         -- Off target: no burst, but closingIn stays (clearing it here made bots stop and start while walking in).
         combat.burstShotsLeft = 0
@@ -258,12 +235,12 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
     end
     local automatic = combat.gunAutomatic
     -- Effective range (Weapon.HoldFireRange); once holding, fire resumes only inside 90% of it (no flicker at the line).
-    local effectiveRange = Weapon.HoldFireRange(combat, profile)
+    local effectiveRange = Weapon.HoldFireRange(combat)
     local holdLine = combat.closingIn and effectiveRange * 0.9 or effectiveRange
     -- Ammo saving: an automatic low on ammo closes in rather than trade shots past 40 m (mostly misses), unless that enemy
     -- is shooting it.
     local beingShotByIt = combat.attackerTimer > 0 and combat.attackerId == target.id
-    local savingAmmo = automatic and combat.lowAmmo and distance > (combat.closingIn and 36 or 40) * profile.rangeScale and not beingShotByIt
+    local savingAmmo = automatic and combat.lowAmmo and distance > (combat.closingIn and 36 or 40) and not beingShotByIt
     -- (An unreachable target is never "out of range": closing in can't get there.)
     local outOfRange = ((effectiveRange > 0 and distance > holdLine) or savingAmmo) and not BadGoals.TargetUnreachable(bot, target.position)
     if outOfRange and not combat.closingIn and Clock.now - combat.closingInEndedAt < 3 then
@@ -323,7 +300,7 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
     -- The first burst waits for the aim to hold 0.2 s (0.1 s within 8 m); past 15 m each new burst waits 0.1 s.
     -- A running burst isn't interrupted.
     elseif combat.reactionTimer <= 0 and combat.burstPause <= 0 and sightsReady
-        and (combat.burstShotIndex > 0 or combat.settleTime >= (distance < 8 and 0.1 or 0.2) * profile.reactionScale)
+        and (combat.burstShotIndex > 0 or combat.settleTime >= (distance < 8 and 0.1 or 0.2))
         and (combat.burstShotsLeft > 0 or distance < 15 or combat.settleTime >= 0.1) then
         combat.loggedReload = false
         combat.loggedOutOfRange = false
@@ -370,7 +347,7 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
                 combat.burstShotsLeft = 0
                 action.fire = false
                 combat.burstPause = 0.25 + math.random() * 0.25 + distance * 0.008
-                Aiming.DrawShotError(combat, automatic, distance, profile)
+                Aiming.DrawShotError(combat, automatic, distance)
                 Stats.Add("recoilBurstCuts")
             end
         end
