@@ -109,10 +109,37 @@ local function probeFirestormPreRound(stage, force)
     firestormProbeAt = now + 1.0
     local iterator
     local raw
+    local entitySource = "none"
     local iteratorOk = pcall(function()
         iterator = EntityManager:GetIterator("ServerDakarPreRoundEntity")
         raw = iterator and iterator:Next() or nil
     end)
+    if iteratorOk and raw then
+        entitySource = "dakar"
+    else
+        -- Some shipped Tonga runtimes expose only the generic Entity wrapper.
+        -- Use it for a read-only type-name probe when the Dakar wrapper is not
+        -- registered, while keeping the direct path first for newer runtimes.
+        local genericOk = pcall(function()
+            iterator = EntityManager:GetIterator("Entity")
+            for _ = 1, 512 do
+                local candidate = iterator and iterator:Next() or nil
+                if not candidate then
+                    break
+                end
+                local typeInfo = safeField(candidate, "typeInfo")
+                local typeName = safeField(typeInfo, "name") or safeField(typeInfo, "Name")
+                if tostring(typeName or ""):find("ServerDakarPreRoundEntity", 1, true) then
+                    raw = candidate
+                    entitySource = "generic"
+                    break
+                end
+            end
+        end)
+        if not genericOk then
+            raw = nil
+        end
+    end
     local entity = raw
     if raw and type(ServerDakarPreRoundEntity) == "function" then
         pcall(function() entity = ServerDakarPreRoundEntity(raw) end)
@@ -148,8 +175,9 @@ local function probeFirestormPreRound(stage, force)
             table.insert(fields, name .. "=" .. state[name])
         end
     end
-    Log.Notice(string.format("Firestorm native pre-round probe: stage=%s, entity=%s, slots=%d, humans=%d, bots=%d, %s",
-        tostring(stage), iteratorOk and raw and "yes" or "no", total, humans, bots,
+    Log.Notice(string.format("Firestorm native pre-round probe: stage=%s, policy=%s, entity=%s, slots=%d, humans=%d, bots=%d, %s",
+        tostring(stage), firestormPreRoundEnabled and "enabled" or "disabled",
+        raw and ("yes(" .. entitySource .. ")") or "no", total, humans, bots,
         #fields > 0 and table.concat(fields, ", ") or "fields=unavailable"))
 end
 
