@@ -1094,11 +1094,19 @@ local function trySquadBeacon(bot, teamId, targets, ashoreHqs, priorityOnly)
     return false, nil, true
 end
 
-local function spawnTransform(bot)
+local function spawnTransform(bot, hangar)
     local player = bot.player
     local teamId = player.teamId
     bot.shipBorneAt = nil -- (set below for a spawn on the HQ ships: Driving's swim ashore)
     bot._pendingSpawnBoat = nil
+    if hangar then
+        -- Avoid capture points, flags, beacon, frontline and vehicle scans.
+        -- Prefer the game's own team spawn before using the live hangar anchor.
+        if nativeSpawn(player, teamSpawners(teamId)) == 0 and player.soldier then
+            return nil, "a Firestorm hangar spawner", true
+        end
+        return firestormPlayerTransform(player), "a Firestorm hangar anchor", false
+    end
     -- Airborne's attackers have no ground spawn: they deploy into the transport planes (Objectives/Airborne.lua).
     if GameMode.IsAirborne() then
         local spawned, why = Airborne.SpawnAttacker(bot)
@@ -1431,10 +1439,10 @@ local function step(name, start)
     return now
 end
 
-function BotSpawner.Spawn(bot)
+function BotSpawner.Spawn(bot, hangar)
     table.clear(spawnSteps)
     local began = os.clock()
-    local ok = BotSpawner.SpawnSteps(bot)
+    local ok = BotSpawner.SpawnSteps(bot, hangar)
     local total = (os.clock() - began) * 1000
     if total > SLOW_SPAWN_MS then
         Stats.Add("slowSpawns")
@@ -1444,7 +1452,7 @@ function BotSpawner.Spawn(bot)
     return ok
 end
 
-function BotSpawner.SpawnSteps(bot)
+function BotSpawner.SpawnSteps(bot, hangar)
     local mark = os.clock()
     -- A class every deploy, so the mix follows the team as bots die.
     local kitOk = BotSpawner.SelectKit(bot)
@@ -1452,7 +1460,7 @@ function BotSpawner.SpawnSteps(bot)
     if not kitOk then
         return false
     end
-    local transform, where, spawned, spawnGuard, frontTargets = spawnTransform(bot)
+    local transform, where, spawned, spawnGuard, frontTargets = spawnTransform(bot, hangar)
     mark = step("spawnSpot", mark)
     if spawned then
         local soldier = bot.player.soldier

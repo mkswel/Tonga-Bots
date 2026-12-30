@@ -78,7 +78,9 @@ local function applyBotControl(id, lines)
     end
     if action == "remove" then
         local removed, team1, team2 = BotManager.RemoveCount(count, team)
-        respond(id, "ok", string.format("removed=%d|%d|%d\n", removed, team1, team2))
+        local rest = removed - team1 - team2
+        local extra = rest > 0 and ("|" .. tostring(rest)) or ""
+        respond(id, "ok", string.format("removed=%d|%d|%d%s\n", removed, team1, team2, extra))
         return
     end
     respond(id, "error")

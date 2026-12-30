@@ -62,6 +62,12 @@ Events:Subscribe("UpdateManager:Update", function(deltaTime, pass)
     if pass == UpdatePass.UpdatePass_PreSim then
         BotManager.OnPreRoundUpdate()
         local total = Perf.Start()
+        if BotManager.InHangar() then
+            BotManager.OnEngineUpdate(deltaTime)
+            Perf.Stop("total", total)
+            Perf.EndTick(deltaTime, #BotManager.GetBots())
+            return
+        end
         local start = Perf.Start()
         Doors.Update(deltaTime)
         Perf.Stop("doors", start)

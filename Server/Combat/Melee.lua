@@ -373,6 +373,9 @@ end
 -- to a rifle or gadget. This path allows the native melee input even when the
 -- current weapon component reports slot 7 or no firearm ammo object.
 function Melee.TryFirestormAttack(bot, combat, action, soldier, target, aim, live)
+    if target and bot.player and (target.team == bot.player.teamId or target.id == bot.player.id) then
+        return false
+    end
     if bot.rulesMelee == false then
         return false
     end

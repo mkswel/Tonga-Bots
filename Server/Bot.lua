@@ -224,6 +224,7 @@ function Bot:OrderGoal(transform, deltaTime)
     local order = self.order
     local feet = transform.trans
     if order.kind == "objective" then
+        if isFirestormMode() then return self:RoamGoal(feet) end
         return Objectives.Think(self, transform, deltaTime)
     elseif order.kind == "goto" then
         return order.position
@@ -245,7 +246,7 @@ end
 
 -- Every PreSim tick while the bot has a living soldier. alive: this tick's soldier snapshot (Perception.Snapshot).
 -- Exactly one side turns the view: combat ("hold") or the Navigator ("navigate" / "order"); objectives may take over.
-function Bot:Update(deltaTime, soldier, alive)
+function Bot:Update(deltaTime, soldier, alive, hangar)
     self.lifeTime += deltaTime
     local move, action = self.move, self.action
     move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
@@ -253,6 +254,49 @@ function Bot:Update(deltaTime, soldier, alive)
     action.fire, action.zoom, action.reload, action.melee, action.interact, action.selectWeapon = false, false, false, false, false, 0
     action.throwGrenade, action.gadget1, action.gadget2, action.medPouch, action.selfRepair, action.countermeasure, action.toolbox = false, false, false, false, false, false, false
     self.wantCrouch = false
+
+    if hangar then
+        -- No path searches, vehicle plans, supply or firearm scans in the hangar.
+        -- The nearest body controls separation, only an enemy can be attacked.
+        local tf = soldier.worldTransform
+        if not self.passive and not self.player.inVehicle and tf and tf.trans
+            and not Melee.UpdateLock(self, self.combat, deltaTime) then
+            local nearest, target, distance = math.huge, nil, 144
+            for _, other in ipairs(alive) do
+                if other.id ~= self.player.id and not other.inVehicle and other.position then
+                    local d = other.position - tf.trans
+                    if math.abs(d.y) <= Melee.MAX_DY then
+                        local sq = d.x * d.x + d.z * d.z
+                        nearest = math.min(nearest, sq)
+                        if sq < distance and other.team > 0 and other.team <= 64 and other.team ~= self.player.teamId then
+                            target, distance = other, sq
+                        end
+                    end
+                end
+            end
+            if target then
+                local d = target.position - tf.trans
+                Steering.Face(self, tf, d.x, d.z, deltaTime)
+                local f = tf.forward
+                local yaw = math.atan2(f.x * d.z - f.z * d.x, f.x * d.x + f.z * d.z)
+                if distance > 3 and math.abs(yaw) < 1 then move.forward = 0.45 end
+                if distance <= Melee.RANGE ^ 2 then
+                    Melee.TryFirestormAttack(self, self.combat, action, soldier, target,
+                        { horizontal = math.sqrt(distance), yawError = yaw })
+                end
+            else
+                Steering.EnsureView(self, tf)
+            end
+            if nearest < 1.4 then
+                move.forward = -0.35
+                move.strafe = self.player.id % 2 == 0 and 0.35 or -0.35
+            end
+        end
+        Melee.ApplyInputLock(self, false)
+        enforceFirestormMelee(action)
+        self:ApplyInput()
+        return
+    end
 
     -- In the build test (BuildTest.lua sets it): the test drives the bot.
     if self.buildTest then
@@ -335,7 +379,7 @@ function Bot:Update(deltaTime, soldier, alive)
     local goal = self:OrderGoal(transform, deltaTime)
     Perf.Stop("orderGoal", start)
     start = Perf.Start()
-    local objectiveOrder = self.order.kind == "objective"
+    local objectiveOrder = self.order.kind == "objective" and not isFirestormMode()
     local feet = transform.trans
     -- Systems Combat.Update calls at fixed points of its own order.
     local owner = {

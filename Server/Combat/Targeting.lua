@@ -64,6 +64,12 @@ end
 function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
     -- Re-validate the current target against this tick's snapshot.
     local target = Perception.Find(alive, combat.targetId)
+    local mode = Game:GetGameMode()
+    local dakar = mode == "DakarSolo0" or mode == "DakarDuo0" or mode == "DakarSquad0"
+    local maxTeam = dakar and 64 or 2
+    if target and (target.team == me.team or target.team < 1 or target.team > maxTeam) then
+        target, combat.targetId, combat.engagedId = nil, nil, nil
+    end
     if not target then
         combat.targetVisible = false
         combat.aimHead = false
@@ -97,7 +103,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
     local memory = (1 + 0.35 * profile.awareness) * (objective and profile.distraction or (1 + 0.4 * profile.battle))
     for _, soldier in ipairs(alive) do
         -- (Not one in a vehicle: its soldier transform can be far off the seat. Main guns use their own list - TankGun.)
-        if soldier.id == me.id or soldier.team == me.team or (soldier.team ~= 1 and soldier.team ~= 2) or soldier.inVehicle then
+        if soldier.id == me.id or soldier.team == me.team or soldier.team < 1 or soldier.team > maxTeam or soldier.inVehicle then
             continue
         end
         local p = soldier.position
