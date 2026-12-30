@@ -2881,9 +2881,11 @@ local function drive(bot, deltaTime, alive)
         -- on foot for the rest of this life.
         abandoned[d.vehicleId] = { at = Clock.now, position = position }
         bot.avoidVehicleId, bot.wantsVehicle = d.vehicleId, false
-        release(bot, string.format("the %s is stuck at [%.1f, %.1f] (%d failed reverse(s), %.0f s without progress, %.0f m driven, goal %.0f m (best %.0f), waypoint %d of %d, last block %s) - bailing",
+        local bail = string.format("the %s is stuck at [%.1f, %.1f] (%d failed reverse(s), %.0f s without progress, %.0f m driven, goal %.0f m (best %.0f), waypoint %d of %d, last block %s) - bailing",
             d.typeName, position.x, position.z, d.reverseCount, d.stuckTimer, flat(position, d.startPosition), goalDistance, d.bestGoal,
-            d.waypoint, d.path and #d.path or 0, d.lastBlock or "none"))
+            d.waypoint, d.path and #d.path or 0, d.lastBlock or "none")
+        Log.Notice(bot.name .. ": " .. bail)
+        release(bot, bail)
     end
 end
 
@@ -3150,18 +3152,23 @@ function Driving.Update(bot, transform, goal, deltaTime, alive)
     if d.phase ~= "driving" then
         own = nil
     end
-    local rushGoal = GameMode.IsRush() and goal ~= nil
+    -- A retreating crew keeps the fall-back goal: neither enemy-armour hunting nor the AA rear hold may replace it.
+    -- (The sector's order is the objective then, exactly like Rush's MCOM. Driving.drive still prefers the spot
+    -- inside the combat area while the hull is outside it.)
+    local o = bot.objective
+    local retreating = (o and (o.retreating or o.outside)) or (bot.bounds and bot.bounds.outside)
+    local orderedGoal = (GameMode.IsRush() and goal ~= nil) or retreating
     local sailingAmphib = d.watercraft and not d.ashore
     if own and own.armour and TankGun.IsAAGun(own.type) then
         d.huntId = nil
-        if not hasEnemyPlane(bot.player.teamId) then
+        if not retreating and not hasEnemyPlane(bot.player.teamId) then
             local fallback = d.startPosition and not Bounds.IsOutside(d.startPosition, bot.player.teamId) and d.startPosition or nil
             local hold = nearestFriendlyFlag(own.position, bot.player.teamId) or fallback
             if hold then
                 d.goal = hold
             end
         end
-    elseif own and own.armour and not sailingAmphib and not rushGoal and not (bot.tankGun and bot.tankGun.target) then
+    elseif own and own.armour and not sailingAmphib and not orderedGoal and not (bot.tankGun and bot.tankGun.target) then
         local hunt = nearestEnemyArmour(bot, d)
         if hunt then
             d.goal = hunt.position

@@ -613,7 +613,9 @@ function TankDeploys.Continue(bot, deltaTime)
     end
     local result, unlocks = player:SpawnInVehicle(deploy.spawner, deploy.bundle, planeWeapons(deploy.bundle))
     local vehicle = result == 0 and player.vehicle
-    Log.Limited("tank deploy", string.format("%s: %s on team %d after %.1f s (%d loadout unlocks) -> result %d%s", bot.name, short,
+    -- Notice: one line per actual deploy attempt, always visible so a missing vehicle class (e.g. a team that never
+    -- deploys ground vehicles) can be verified from the normal TONGA log without enabling DebugLog.
+    Log.Notice(string.format("tank deploy: %s: %s on team %d after %.1f s (%d loadout unlocks) -> result %d%s", bot.name, short,
         player.teamId, deploy.waited, unlocks or 0, result, vehicle and string.format(" (in %s, seat %s)", tostring(vehicle.controllableType):match("[^/]+$") or "?",
         tostring(player.controlledEntryId)) or ""))
     if result == 2 then

@@ -200,6 +200,18 @@ function Objectives.Think(bot, transform, deltaTime)
         o.escort = nil
         return Rush.Hint(bot, transform)
     end
+    -- Sector fall-back applies to vehicles too: a tank/transport crew in the old sector must drive to the next
+    -- sector's flag (or its own HQ), not get a normal attack/defend choice or a nil goal. On foot Objectives.Move
+    -- still does the actual Navigator call through Sectors.UpdateRetreat, sharing the same cached destination.
+    if GameMode.HasSectors() then
+        local retreat = Sectors.RetreatGoal(bot, transform, deltaTime)
+        if retreat then
+            o.point = nil
+            o.escort = nil
+            Conquest.ClearFlag(bot, tick)
+            return retreat
+        end
+    end
     -- In a human-led squad: the leader's flag, else with the leader (SquadLead; not in the plant modes or Final Stand).
     local leaderGoal = nil
     if not GameMode.HasPlantObjectives() and not GameMode.IsFinalStand() then

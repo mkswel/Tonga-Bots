@@ -61,6 +61,7 @@ end
 local function boot()
     defaults()
     assets, groups, players, spawners = {}, {}, {}, {}
+    capturePoints, baseByKey, baseKeys = {}, {}, {}
     warnings, lastWarning, applied, calls, mode = 0, nil, 0, 0, ''
     modules = {
         Config = { LoadoutSlots = { 0, 1, 2, 5, 6 } }, Clock = { now = 100 },
@@ -69,6 +70,8 @@ local function boot()
         Behavior = { For = function() return { antitank = 0, vehicle = 0 } end, ProEnabled = yes },
         GameMode = { HasSectors = no }, Vehicles = { List = function() return {} end, Track = noop },
         Driving = { Walled = no, Adopt = noop }, Flying = { LostOnSpawn = no, Adopt = noop },
+        Points = { IsBase = function(point) return baseKeys[point.key] == true end,
+            Get = function(key) return baseByKey[key] end },
     }
     host = setmetatable({
         Settings = { Get = function(first, second, third)
@@ -93,7 +96,7 @@ local function boot()
         end },
         CustomGamesWeaponSettingsAsset = identity, CustomGamesWeaponSetting = identity, UnlockDependency = identity,
         SoldierWeaponUnlockAsset = identity, VeniceSoldierCustomizationAsset = identity,
-        VehicleSpawnerEntity = identity, SpawnEntity = identity,
+        VehicleSpawnerEntity = identity, SpawnEntity = identity, CapturePointEntity = identity,
         CustomizeSoldierData = function()
             local weapons = {}
             weapons.add = function(self, value) table.insert(self, value) end
@@ -104,9 +107,10 @@ local function boot()
         RayCastFlags = setmetatable({}, { __index = function() return 0 end }),
         Game = { GetGameMode = function() return mode end, IsOutsideCombatArea = no },
         PlayerManager = { GetPlayers = function() return players end },
-        EntityManager = { GetIterator = function()
+        EntityManager = { GetIterator = function(_, kind)
+            local list = kind == 'ServerCapturePointEntity' and capturePoints or spawners
             local i = 0
-            return { Next = function() i += 1 return spawners[i] end }
+            return { Next = function() i += 1 return list[i] end }
         end },
     }, { __index = getfenv() })
     host.require = function(path)
@@ -653,6 +657,9 @@ local function vehicleCase(kind, team, disableDuringWait)
     local spawner = { uniqueId = 1, isValid = true, offersVehicles = true, canGiveVehicle = true,
         vehicleReady = true, team = team, isEnabled = true, GetVehicleBundles = function() return { bundle } end }
     spawners = { spawner }
+    capturePoints = { { uniqueId = 99, isValid = true, GetSpawner = function() return spawner end } }
+    baseByKey = { [99] = { key = 99, team = team, controlled = true, enabled = true } }
+    baseKeys = { [99] = true }
     local deploys = host.require('TankDeploys')
     deploys.Reset()
     deploys.Update(6)
@@ -678,6 +685,33 @@ for _, kind in ipairs({ 'tank', 'plane' }) do
     end
 end
 print('PASS tanker and pilot inventory, both teams and rule changes during bundle loading')
+
+do
+    local gun = weapon('crew/gun', 6)
+    local bundle = 'vehicles/Vehicle_Tank_Test'
+    local function tankSpawner(uniqueId)
+        return { uniqueId = uniqueId, isValid = true, offersVehicles = true, canGiveVehicle = true,
+            vehicleReady = true, team = 1, isEnabled = true,
+            GetVehicleBundles = function() return { bundle } end }
+    end
+
+    -- A ground vehicle spawner that is not tied to an HQ capture point must stay deployable. (A previous revision
+    -- required an HQ capture-point link, which removed all bot vehicle deploys on Iwo Jima for both teams.)
+    local rules = boot()
+    kit('Gameplay/Kits/UKTanker', { [0] = { gun } })
+    local b = bot(1)
+    players = { b.player }
+    local forward = tankSpawner(11)
+    spawners = { forward }
+    capturePoints = {}
+    baseByKey, baseKeys = {}, {}
+    local deploys = host.require('TankDeploys')
+    deploys.Reset()
+    deploys.Update(6)
+    check(deploys.Begin(b) and b.tankDeploy and b.tankDeploy.spawner == forward,
+        'a ground vehicle spawner without an HQ capture-point link stays deployable')
+end
+print('PASS ground vehicle spawners are not restricted to an HQ capture-point link')
 
 do
     local rules = boot()

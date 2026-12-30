@@ -168,6 +168,7 @@ lists every bot decision. This is meant for developers, and the log gets very lo
 - **[dm_tomhe](https://github.com/DmTomHL)**: contributor (spawn and navigation fixes, cover search, tank and gun-post gunners).
 - **[fun-bots](https://github.com/Joe91/fun-bots)** (Venice Unleashed): the idea of server bots that play like real players.
 - **[TONGA](https://marne.io)**: the server platform the bots run on.
+- **[BFV人机整合包 Pro版](https://space.bilibili.com/435139199)**: thanks to its author **坤儿是萌新** (Bilibili UP主).
 
 ## AI use
 
@@ -175,8 +176,10 @@ AI was used in making Tonga-Bots. Every change is tested on a real server before
 
 ## Offline equipment tests
 
-With Python 3 and the standalone Luau CLI installed, run `python Tests/run_server_rules.py <path-to-luau>` and
-`python Tests/run_pro_features.py <path-to-luau>`. Keep `luau-compile` beside `luau`. The runners compile the
-plugin and test the actual rules, loadout, infantry selection, native deployment, curated routes, Firestorm gates
-and conditional repair calls against synthetic hosts.
+With Python 3 and the standalone Luau CLI installed, run `python Tests/run_server_rules.py <path-to-luau>`,
+`python Tests/run_pro_features.py <path-to-luau>` and `python Tests/run_spawn_retreat.py <path-to-luau>`. Keep
+`luau-compile` beside `luau`. The runners compile the plugin and test the actual rules, loadout, infantry selection,
+native deployment, curated routes, Firestorm gates, conditional repair calls, deploy-point eligibility,
+forward/flag vehicle spawners, sector retreat goals and the vehicle out-of-bounds keep/exit policy against synthetic
+hosts.
 See [Server equipment rules](docs/ServerEquipmentRules.md) for the integration and timing contract.

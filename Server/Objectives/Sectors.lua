@@ -1,6 +1,7 @@
 -- Sector modes (Breakthrough, Frontlines, Rush): the game's fall-back order, where a fallen sector's losers go, and
 -- sector-dependent spawn rules. The attack / defend split comes from the flags (Points.lua).
 
+local Clock = require('../Clock')
 local Log = require('../Log')
 local Stats = require('../Stats')
 local Navigator = require('../Movement/Navigator')
@@ -87,13 +88,24 @@ local function pickRetreatFlag(feet, team)
     return bestAny, bestAnyD
 end
 
--- On the retreat list or outside the combat area (the game drops bots from the list too early): during the fall-back
--- grace period head straight to the next sector's flag; when simply outside bounds head 8 m inside toward a valid flag.
--- True while it drives the bot.
-function Sectors.UpdateRetreat(bot, transform, deltaTime)
+-- Refresh the fall-back state and pick its destination (the next sector's flag / own HQ). Used by both on-foot and
+-- vehicle crews: while a sector falls the combat area moves and a vehicle in the old sector is outside as well.
+-- Returns the destination while the bot should still move to it, nil when not retreating (or already there).
+-- Cached per Clock.now so Objectives.Think (vehicle goal) and Objectives.Move (on-foot navigation) in one think tick
+-- do not age the timers twice.
+function Sectors.RetreatGoal(bot, transform, deltaTime)
     local o = bot.objective
     local feet = transform.trans
     local team = bot.player.teamId
+    -- Some seats report a soldier transform far from the hull: the crew's position is the vehicle's position.
+    local vehicle = bot.drive and bot.drive.vehicle
+    if vehicle and vehicle.isValid and vehicle.transform and vehicle.transform.trans then
+        feet = vehicle.transform.trans
+    end
+    if o.retreatStateAt == Clock.now then
+        return (o.retreatTo and flat(o.retreatTo, feet) > 8) and o.retreatTo or nil
+    end
+    o.retreatStateAt = Clock.now
     o.outsideTimer = (o.outsideTimer or 0) - deltaTime
     if o.outsideTimer <= 0 then
         o.outsideTimer = RETREAT_CHECK
@@ -101,7 +113,7 @@ function Sectors.UpdateRetreat(bot, transform, deltaTime)
     end
     if not o.retreating and not o.outside then
         o.retreatTo = nil
-        return false
+        return nil
     end
     o.retreatPickTimer -= deltaTime
     if o.retreatPickTimer <= 0 or not o.retreatTo then
@@ -139,18 +151,29 @@ function Sectors.UpdateRetreat(bot, transform, deltaTime)
         end
     end
     if not o.retreatTo then
-        return false
+        return nil
     end
     local d = flat(o.retreatTo, feet)
     if d <= 8 then
         -- There (or still outside bounds: Bounds.SteerBack / flag logic take over). retreatTo is kept: clearing it
         -- re-picked the flag (area checks, staging loop, navmesh snaps) every tick for every bot standing there.
-        return false
+        return nil
     end
     o.why = "the game's fall-back order"
     o.activity = string.format("retreating (%.0f m to go)", d)
+    return o.retreatTo
+end
+
+-- On the retreat list or outside the combat area (the game drops bots from the list too early): during the fall-back
+-- grace period head straight to the next sector's flag; when simply outside bounds head 8 m inside toward a valid flag.
+-- True while it drives the on-foot bot. Vehicle crews use Sectors.RetreatGoal through Objectives.Think instead.
+function Sectors.UpdateRetreat(bot, transform, deltaTime)
+    local goal = Sectors.RetreatGoal(bot, transform, deltaTime)
+    if not goal then
+        return false
+    end
     Stats.Add("retreatTicks")
-    Navigator.NavigateTo(bot, transform, o.retreatTo, deltaTime, true)
+    Navigator.NavigateTo(bot, transform, goal, deltaTime, true)
     return true
 end
 

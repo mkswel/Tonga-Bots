@@ -17,6 +17,12 @@ local MOVED_RINGS = { 10, 20, 35, 50, 70, 95, 125, 180 } -- m out the area-moved
 local PING_PONG_WINDOW = 15.0 -- s window for consecutive OOB returns to escalate into an area bypass
 local AHEAD_BLOCK_WINDOW = 4.0 -- s window for consecutive ahead-OOB blocks to escalate into an area bypass
 local BYPASS_ESCALATE_COUNT = 2 -- repeated blocks or returns before requesting an area bypass
+local VEHICLE_EXIT_AFTER = 5.0 -- s outside before a vehicle crew is considered for leaving (TimeToReturn is 10 s)
+local VEHICLE_STUCK_GRACE = 2.0 -- s with no progress toward the inside spot before a mobile crew is ejected
+
+local function flat(a, b)
+    return math.sqrt((a.x - b.x) ^ 2 + (a.z - b.z) ^ 2)
+end
 
 local function newState()
     return { timer = 0.0, lastInside = nil, outside = false, aheadBlocks = 0, lastAheadBlockAt = -1e9, pingPongCount = 0, lastReturnAt = -1e9 }
@@ -125,6 +131,7 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
             end
             state.outside = false
             state.lastInside, state.returnTo = feet, nil
+            state.vehicleOutsideSince, state.vehicleProgressAt, state.vehicleBestDist, state.vehicleKeepLogged = nil, nil, nil, nil
             -- Look ahead along the body's facing: the way on leaves the area there.
             local forward = transform.forward
             local length = math.sqrt(forward.x ^ 2 + forward.z ^ 2)
@@ -186,29 +193,16 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
                         bot.name, feet.x, feet.z, MOVED_RINGS[#MOVED_RINGS]))
                     state.lastInside = nil
                     state.outside = false
+                    state.vehicleOutsideSince, state.vehicleProgressAt, state.vehicleBestDist, state.vehicleKeepLogged = nil, nil, nil, nil
                 end
                 bot.nav.stuck = true
             else
-                -- In a land vehicle outside for 5 s, moving or not: get out and walk back (the game's TimeToReturn is
-                -- 10 s; the vehicle's own stuck exit is too slow). Not in planes or at sea: crews thrown out there die.
-                if inVehicle == true and Water.OnLand(feet) and state.outside and state.outsideSince and Clock.now - state.outsideSince > 5 then
-                    Stats.Add("boundsVehicleExits")
-                    Log.Limited("bounds vehicle exit", string.format("%s's vehicle stuck outside the combat area at [%.1f, %.1f] for %.0f s - getting out to walk back",
-                        bot.name, feet.x, feet.z, Clock.now - state.outsideSince))
-                    bot.player:ExitVehicle(true)
-                    if not DrivingModule then
-                        DrivingModule = require('Driving')
-                    end
-                    if DrivingModule and DrivingModule.Forget then
-                        DrivingModule.Forget(bot)
-                    end
-                    state.outsideSince = Clock.now
-                end
+                local now = Clock.now
                 -- (Out again within 10 s keeps the first exit's clock and spot: the game's timer doesn't reset either.)
-                if not state.outside and (not state.outsideSince or Clock.now - (state.lastOutsideAt or 0) > 10) then
-                    state.outsideSince, state.outsideAt = Clock.now, feet
+                if not state.outside and (not state.outsideSince or now - (state.lastOutsideAt or 0) > 10) then
+                    state.outsideSince, state.outsideAt = now, feet
                 end
-                state.lastOutsideAt = Clock.now
+                state.lastOutsideAt = now
                 if not state.outside then
                     -- Aim RETURN_DEPTH m past the last inside spot (if inside): that spot sits right at the border, and
                     -- bots heading for it drifted along the line and stayed out.
@@ -230,6 +224,63 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
                         bot.drive.repathTimer = 0.0
                     end
                     Stats.Add("boundsLeft")
+                end
+                -- Vehicle crews: only a mobile vehicle that cannot make progress back inside is abandoned. Driving's
+                -- outsideReturn target already steers the hull to state.returnTo / lastInside; the old rule ejected
+                -- every crew after 5 s, even a tank driving back at full speed and every rider in it. Fixed guns
+                -- ('manning') keep the old rule. No ejects in planes or at sea (Water.OnLand(feet) is false there).
+                local drive = bot.drive
+                local mobile = drive ~= nil and (drive.phase == "driving" or drive.phase == "riding")
+                if inVehicle == true and Water.OnLand(feet) then
+                    if mobile then
+                        state.vehicleOutsideSince = state.vehicleOutsideSince or now
+                        local target = state.returnTo or state.lastInside
+                        local dist = target and flat(feet, target) or math.huge
+                        if not state.vehicleBestDist then
+                            state.vehicleProgressAt, state.vehicleBestDist = now, dist
+                        elseif dist <= state.vehicleBestDist - 1.0 then
+                            state.vehicleProgressAt, state.vehicleBestDist = now, dist
+                        elseif dist > state.vehicleBestDist + 25.0 then
+                            -- Driven well away from the inside spot: count progress from here, not from an old best.
+                            state.vehicleProgressAt, state.vehicleBestDist = now, dist
+                        end
+                        local outsideFor = now - state.vehicleOutsideSince
+                        local noProgressFor = now - (state.vehicleProgressAt or now)
+                        if state.outside and outsideFor > VEHICLE_EXIT_AFTER then
+                            if noProgressFor > VEHICLE_STUCK_GRACE then
+                                Stats.Add("boundsVehicleExits")
+                                Stats.Add("boundsVehicleStuckExits")
+                                Log.Notice(string.format("%s's vehicle stuck outside the combat area at [%.1f, %.1f] for %.0f s (no progress for %.1f s) - getting out to walk back",
+                                    bot.name, feet.x, feet.z, outsideFor, noProgressFor))
+                                bot.player:ExitVehicle(true)
+                                if not DrivingModule then
+                                    DrivingModule = require('Driving')
+                                end
+                                if DrivingModule and DrivingModule.Forget then
+                                    DrivingModule.Forget(bot)
+                                end
+                                state.outsideSince, state.vehicleOutsideSince = now, now
+                                state.vehicleProgressAt, state.vehicleBestDist = now, nil
+                            elseif not state.vehicleKeepLogged then
+                                state.vehicleKeepLogged = true
+                                Stats.Add("boundsVehicleKept")
+                                Log.Notice(string.format("%s's vehicle is driving back into the combat area from [%.1f, %.1f] (%.0f m to the inside spot) - crew stays aboard",
+                                    bot.name, feet.x, feet.z, dist))
+                            end
+                        end
+                    elseif state.outside and state.outsideSince and now - state.outsideSince > VEHICLE_EXIT_AFTER then
+                        Stats.Add("boundsVehicleExits")
+                        Log.Notice(string.format("%s's vehicle stuck outside the combat area at [%.1f, %.1f] for %.0f s - getting out to walk back",
+                            bot.name, feet.x, feet.z, now - state.outsideSince))
+                        bot.player:ExitVehicle(true)
+                        if not DrivingModule then
+                            DrivingModule = require('Driving')
+                        end
+                        if DrivingModule and DrivingModule.Forget then
+                            DrivingModule.Forget(bot)
+                        end
+                        state.outsideSince = now
+                    end
                 end
                 state.outside = true
             end

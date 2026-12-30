@@ -56,6 +56,26 @@ function Points.IsBase(p)
     return bases[p.key] == true
 end
 
+-- Which kind of deploy point this is for `teamId` right now: "hq", "flag" or nil.
+-- HQ bases are live (Points.IsBase), so a flag the defenders owned at level start no longer counts as an HQ after it
+-- changes hands. A flag is only a deploy point while it is an active, capturable objective of the team. In
+-- Breakthrough only the defending team reaches objectives by deploying: attackers use their HQ, squad and beacons.
+function Points.DeployKind(p, teamId)
+    if not p or not p.enabled or (teamId ~= 1 and teamId ~= 2) then
+        return nil
+    end
+    if Points.IsBase(p) then
+        return (p.team == teamId and p.controlled) and "hq" or nil
+    end
+    if not Points.IsCapturable(p) or p.team ~= teamId or not p.controlled then
+        return nil
+    end
+    if GameMode.Current() == "Breakthrough" and teamId ~= Points.DefenderTeam() then
+        return nil
+    end
+    return "flag"
+end
+
 -- Capturable right now: Enabled and CaptureEnabled, not locked. Never in Rush, where the points beside the MCOMs stay
 -- capturable after they are destroyed.
 function Points.IsCapturable(p)

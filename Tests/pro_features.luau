@@ -76,7 +76,7 @@ loaded = {
     Clock = { now = 200 },
     Log = { Notice = noop, Limited = noop },
     Stats = { Add = noop },
-    Vehicles = { List = function() return {} end },
+    Vehicles = { List = function() return {} end, Find = function() return nil end },
     Navigator = {},
     Bounds = { IsOutside = no },
     Water = { IsWaterAt = no, IsDeep = no },
@@ -86,9 +86,10 @@ loaded = {
 }
 local repairVehicles = host.require("RepairVehicles")
 local entity = { isValid = true, uniqueId = 7, transform = { trans = vector.create(0, 0, 0), forward = vector.create(1, 0, 0) },
-    controllableType = "VEH_Tank" }
+    controllableType = "Live/Test/VEH_Tank_Test" }
 local function support(id)
-    return { kitClass = "Support", player = { id = id, teamId = 1, inVehicle = false, soldier = { isAlive = true } } }
+    return { kitClass = "Support", loadoutNames = { [3] = "Gameplay/Weapons/Common/U_BuildTool_Shared" },
+        player = { id = id, teamId = 1, inVehicle = false, soldier = { isAlive = true } } }
 end
 check(repairVehicles.AssignRequest(support(1), 1, entity, 45) and repairVehicles.HasPriority(support(1)),
     "first Pro repair request should attach to a Support bot")
@@ -102,6 +103,35 @@ enabled = true
 repairVehicles.ClearPlayerRequests()
 check(repairVehicles.CountRepairers(entity.uniqueId) == 0 and not repairVehicles.HasPriority(support(1)),
     "Firestorm/mode cleanup must drop pending Pro requests")
+check(repairVehicles.CanRepairEntity(entity), "a tank target is repairable")
+check(repairVehicles.CanRepairEntity({ isValid = true, controllableType = "Live/Pacific/Vehicles/VEH_Transport_Willys" }),
+    "a land transport target is repairable")
+check(not repairVehicles.CanRepairEntity({ isValid = true, controllableType = "Live/Pacific/Vehicles/VEH_Transport_Higgins" }),
+    "a watercraft transport is not repairable on foot")
+local noTool = support(5)
+noTool.loadoutNames[3] = "Gameplay/Weapons/Common/NoGadget1"
+check(not repairVehicles.AssignRequest(noTool, 1, entity, 45), "a Support bot without the repair tool is not assignable")
+local downed = support(6)
+downed.player.soldier.isInteractiveManDown = true
+check(not repairVehicles.AssignRequest(downed, 1, entity, 45), "a downed Support bot is not assignable")
+
+-- A priority repair request for a ground vehicle without hull dimensions (e.g. a transport/emplacement type that
+-- vehicleDims does not cover) must be released, not pass nil dims into hullMetrics and abort the server update.
+do
+    local badEntity = { isValid = true, uniqueId = 8, health = 500, maxHealth = 1000,
+        transform = { trans = vector.create(0, 0, 0), forward = vector.create(1, 0, 0) },
+        controllableType = "VEH_Transport_Test" }
+    local badBot = {
+        kitClass = "Support", buildTest = false, name = "repair-test",
+        loadoutNames = { [3] = "Gameplay/Weapons/Common/U_BuildTool_Shared" },
+        player = { id = 11, teamId = 1, inVehicle = false, soldier = { isAlive = true } },
+        Soldier = function(self) return self.player.soldier end,
+    }
+    check(repairVehicles.AssignRequest(badBot, 1, badEntity, 45), "unsupported hull request is queued first")
+    local ok, result = pcall(repairVehicles.MovePriority, badBot, { trans = vector.create(0, 0, 0) }, 0.1)
+    check(ok and result == false, "unsupported hull dims must not crash the priority repair move")
+    check(not repairVehicles.HasPriority(badBot), "unsupported hull request is released")
+end
 print("PASS Pro repair requests attach to the unified RepairVehicles queue")
 
 -- Q polling reads input only when a damaged player tank is a candidate, and zero times in Firestorm.
@@ -124,6 +154,7 @@ loaded = {
         CountRepairers = function() return 3 end,
         CanAssign = no,
         AssignRequest = no,
+        CanRepairEntity = function() return true end,
         ClearPlayerRequests = function() clears += 1 end,
     },
 }
