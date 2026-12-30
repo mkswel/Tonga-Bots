@@ -81,6 +81,10 @@ At first, everyone can use every command. On a public server, open `Shared\Confi
 your name in `Admins`, e.g. `Admins = { "YourName" },`. Then only the players listed there can change settings or
 add and remove bots. Everyone can still send reports.
 
+## Firestorm warmup
+
+The compatible Tonga-Pilot runtime counts Bots toward the native warmup target only when the host selects **Disable pre-round** in Solo, Duo or Squad. The server log reports the native player count, target, enrolled Bots and countdown state under `Firestorm native warmup`.
+
 ## Settings
 
 The settings you might want to change, with `!bots set` or in `Shared\Config.lua`:
