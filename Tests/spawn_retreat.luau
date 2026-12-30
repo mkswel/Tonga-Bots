@@ -1,5 +1,5 @@
--- Offline behaviour tests for Breakthrough deploy eligibility, HQ-only ground vehicle spawners, sector retreat
--- goals (on foot and in vehicles) and the vehicle out-of-bounds keep/exit policy.
+-- Offline behaviour tests for Breakthrough deploy eligibility, sector retreat goals (on foot and in vehicles) and
+-- the vehicle out-of-bounds keep/exit policy.
 -- Real modules under test are injected into `sources` by run_spawn_retreat.py; everything else is a small stub.
 
 local noop = function() end
@@ -179,17 +179,17 @@ local function newState(mode, outside)
     return state
 end
 
--- Breakthrough: HQ bases are unlabelled; every labelled team-owned point is a flag, even when the game leaves a
--- later sector's flag enabled but not capturable. Defenders reach flags, attackers only their HQ.
+-- Breakthrough: defenders reach their active held flags; attackers only their HQ. A future-sector flag is not a
+-- deploy point until its sector opens (disabled at level start, demoted out of the HQ bases once it enables).
 local function testBreakthroughDeployKinds()
     local state = newState('Breakthrough0', function(position) return (position.x or 0) < 0 end)
     local points = {
         makePoint(1, '', 1, -200, { capturable = false }),
         makePoint(2, '', 2, -300, { capturable = false }),
         makePoint(10, 'A', 2, 100),
-        makePoint(11, 'B', 2, 200, { capturable = false }),
-        makePoint(12, 'OLD', 2, -50, { capturable = false }),
-        makePoint(13, 'TAKEN', 1, -100, { capturable = false }),
+        makePoint(11, 'B', 2, 200, { capturable = false, enabled = false }),
+        makePoint(12, 'OLD', 2, -50),
+        makePoint(13, 'TAKEN', 2, -100),
     }
     state.points = points
     local byId = indexPoints(points)
@@ -200,12 +200,27 @@ local function testBreakthroughDeployKinds()
     check(Points.DeployKind(Points.Get(1), 1) == 'hq', 'unlabelled owned HQ is an HQ deploy point')
     check(Points.DeployKind(Points.Get(1), 2) == nil, 'enemy HQ is not a deploy point')
     check(Points.DeployKind(Points.Get(2), 2) == 'hq', 'defender HQ is an HQ deploy point')
-    check(not Points.IsBase(Points.Get(11)), 'future-sector flag is never an HQ base')
     check(Points.DeployKind(Points.Get(10), 2) == 'flag', 'defender may deploy on its active flag')
     check(Points.DeployKind(Points.Get(10), 1) == nil, 'Breakthrough attackers may not deploy on objectives')
-    check(Points.DeployKind(Points.Get(13), 1) == nil, 'captured old-sector flag is not deployable by attackers')
-    check(Points.DeployKind(Points.Get(12), 2) == nil, 'lost/old-sector flag is not deployable by defenders')
     check(Points.DeployKind(Points.Get(11), 2) == nil, 'future-sector flag is not deployable yet')
+
+    -- The future sector's flag switches on (it was disabled): it must leave the HQ bases and stay non-deployable
+    -- until it becomes capturable.
+    byId[11].isEnabled = true
+    Points.Update(0.6)
+    check(not Points.IsBase(Points.Get(11)), 'enabled future-sector flag is demoted from the HQ bases')
+    check(Points.DeployKind(Points.Get(11), 2) == nil, 'future-sector flag is not deployable after it enables')
+
+    -- Sector falls: OLD loses its CaptureEnabled for the defender; TAKEN is captured by the attacker and then
+    -- becomes an old-sector flag. Neither may be deployed on, and neither may turn into an HQ base.
+    byId[12].isCaptureEnabled = false
+    byId[13].isCaptureEnabled = false
+    byId[13].team = 1
+    Points.Update(0.6)
+    check(Points.DeployKind(Points.Get(12), 2) == nil, 'lost/old-sector flag is not deployable by defenders')
+    check(Points.DeployKind(Points.Get(13), 1) == nil, 'captured old-sector flag is not deployable by attackers')
+    check(Points.DeployKind(Points.Get(13), 2) == nil, 'captured old-sector flag is not deployable by its old owner')
+    check(not Points.IsBase(Points.Get(13)), 'captured sector flag is not an HQ base')
 
     -- mid-capture: owner has flipped but the flag is not controlled yet
     byId[10].isControlled = false

@@ -2881,9 +2881,11 @@ local function drive(bot, deltaTime, alive)
         -- on foot for the rest of this life.
         abandoned[d.vehicleId] = { at = Clock.now, position = position }
         bot.avoidVehicleId, bot.wantsVehicle = d.vehicleId, false
-        release(bot, string.format("the %s is stuck at [%.1f, %.1f] (%d failed reverse(s), %.0f s without progress, %.0f m driven, goal %.0f m (best %.0f), waypoint %d of %d, last block %s) - bailing",
+        local bail = string.format("the %s is stuck at [%.1f, %.1f] (%d failed reverse(s), %.0f s without progress, %.0f m driven, goal %.0f m (best %.0f), waypoint %d of %d, last block %s) - bailing",
             d.typeName, position.x, position.z, d.reverseCount, d.stuckTimer, flat(position, d.startPosition), goalDistance, d.bestGoal,
-            d.waypoint, d.path and #d.path or 0, d.lastBlock or "none"))
+            d.waypoint, d.path and #d.path or 0, d.lastBlock or "none")
+        Log.Notice(bot.name .. ": " .. bail)
+        release(bot, bail)
     end
 end
 

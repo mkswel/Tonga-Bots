@@ -76,7 +76,7 @@ loaded = {
     Clock = { now = 200 },
     Log = { Notice = noop, Limited = noop },
     Stats = { Add = noop },
-    Vehicles = { List = function() return {} end },
+    Vehicles = { List = function() return {} end, Find = function() return nil end },
     Navigator = {},
     Bounds = { IsOutside = no },
     Water = { IsWaterAt = no, IsDeep = no },
@@ -102,6 +102,23 @@ enabled = true
 repairVehicles.ClearPlayerRequests()
 check(repairVehicles.CountRepairers(entity.uniqueId) == 0 and not repairVehicles.HasPriority(support(1)),
     "Firestorm/mode cleanup must drop pending Pro requests")
+
+-- A priority repair request for a ground vehicle without hull dimensions (e.g. a transport/emplacement type that
+-- vehicleDims does not cover) must be released, not pass nil dims into hullMetrics and abort the server update.
+do
+    local badEntity = { isValid = true, uniqueId = 8, health = 500, maxHealth = 1000,
+        transform = { trans = vector.create(0, 0, 0), forward = vector.create(1, 0, 0) },
+        controllableType = "VEH_Transport_Test" }
+    local badBot = {
+        kitClass = "Support", buildTest = false, name = "repair-test",
+        player = { id = 11, teamId = 1, inVehicle = false, soldier = { isAlive = true } },
+        Soldier = function(self) return self.player.soldier end,
+    }
+    check(repairVehicles.AssignRequest(badBot, 1, badEntity, 45), "unsupported hull request is queued first")
+    local ok, result = pcall(repairVehicles.MovePriority, badBot, { trans = vector.create(0, 0, 0) }, 0.1)
+    check(ok and result == false, "unsupported hull dims must not crash the priority repair move")
+    check(not repairVehicles.HasPriority(badBot), "unsupported hull request is released")
+end
 print("PASS Pro repair requests attach to the unified RepairVehicles queue")
 
 -- Q polling reads input only when a damaged player tank is a candidate, and zero times in Firestorm.

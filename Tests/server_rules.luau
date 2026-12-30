@@ -695,39 +695,23 @@ do
             GetVehicleBundles = function() return { bundle } end }
     end
 
-    -- Both an HQ spawner and a forward flag spawner are available: a bot ground vehicle may only use the HQ one.
+    -- A ground vehicle spawner that is not tied to an HQ capture point must stay deployable. (A previous revision
+    -- required an HQ capture-point link, which removed all bot vehicle deploys on Iwo Jima for both teams.)
     local rules = boot()
     kit('Gameplay/Kits/UKTanker', { [0] = { gun } })
     local b = bot(1)
     players = { b.player }
-    local hqSpawner, flagSpawner = tankSpawner(10), tankSpawner(11)
-    spawners = { hqSpawner, flagSpawner }
-    capturePoints = { { uniqueId = 99, isValid = true, GetSpawner = function() return hqSpawner end } }
-    baseByKey = { [99] = { key = 99, team = 1, controlled = true, enabled = true } }
-    baseKeys = { [99] = true }
+    local forward = tankSpawner(11)
+    spawners = { forward }
+    capturePoints = {}
+    baseByKey, baseKeys = {}, {}
     local deploys = host.require('TankDeploys')
     deploys.Reset()
     deploys.Update(6)
-    check(deploys.Begin(b) and b.tankDeploy and b.tankDeploy.spawner == hqSpawner,
-        'ground vehicles deploy from the HQ spawner, not a flag spawner')
-    check(flagSpawner.reservedBy == nil, 'a flag vehicle spawner is never selected')
-
-    -- A team whose HQ spawner cannot be resolved has no vehicle deploy at all: never fall back to a flag spawner.
-    rules = boot()
-    kit('Gameplay/Kits/UKTanker', { [0] = { gun } })
-    local b2 = bot(1)
-    players = { b2.player }
-    local hq2, flag2 = tankSpawner(20), tankSpawner(21)
-    spawners = { hq2, flag2 }
-    capturePoints = {}
-    baseByKey, baseKeys = {}, {}
-    deploys = host.require('TankDeploys')
-    deploys.Reset()
-    deploys.Update(6)
-    check(not deploys.Begin(b2) and flag2.reservedBy == nil,
-        'no HQ spawner means no bot ground vehicle deploy, never a flag spawner')
+    check(deploys.Begin(b) and b.tankDeploy and b.tankDeploy.spawner == forward,
+        'a ground vehicle spawner without an HQ capture-point link stays deployable')
 end
-print('PASS ground vehicles deploy from HQ spawners only')
+print('PASS ground vehicle spawners are not restricted to an HQ capture-point link')
 
 do
     local rules = boot()

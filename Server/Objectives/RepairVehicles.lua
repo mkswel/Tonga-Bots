@@ -710,12 +710,13 @@ local function move(bot, transform, deltaTime, priority)
         local isPriority = false
         if priority then
             local direct = requestedVehicle(priorityRequest, team)
+            local directDims = direct and vehicleDims(direct) or nil
             local directHp = direct and direct.entity.health or 0
             local directMax = direct and direct.entity.maxHealth or 0
             local directPos = direct and direct.entity.transform and direct.entity.transform.trans
-            if direct and directPos and directMax > 0 and directHp > 0
+            if direct and directDims and directPos and directMax > 0 and directHp > 0
                 and directHp < directMax * REPAIR_STOP_FRAC and (directMax - directHp) >= MIN_DAMAGE_HP then
-                picked, pickedDims, pickedPos, pickedFwd, hp, maxHp = direct, vehicleDims(direct), directPos,
+                picked, pickedDims, pickedPos, pickedFwd, hp, maxHp = direct, directDims, directPos,
                     direct.entity.transform.forward, directHp, directMax
                 isPriority = true
             end
@@ -769,6 +770,13 @@ local function move(bot, transform, deltaTime, priority)
         if not job.priority then
             touchClaim(target.id, botId, soldier)
         end
+    end
+
+    -- Only vehicle types with hull dimensions can be repaired (the priority path above rejects the rest before a
+    -- job is made; a partially constructed job is dropped here instead of calling hullMetrics with nil dims).
+    if not dims then
+        releaseJob(bot, botId, target.id)
+        return false
     end
 
     -- When already welding and live HP reached completion, let Build.StepVehicle record the final delta and finish.

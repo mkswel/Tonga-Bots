@@ -250,7 +250,7 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
                             if noProgressFor > VEHICLE_STUCK_GRACE then
                                 Stats.Add("boundsVehicleExits")
                                 Stats.Add("boundsVehicleStuckExits")
-                                Log.Limited("bounds vehicle exit", string.format("%s's vehicle stuck outside the combat area at [%.1f, %.1f] for %.0f s (no progress for %.1f s) - getting out to walk back",
+                                Log.Notice(string.format("%s's vehicle stuck outside the combat area at [%.1f, %.1f] for %.0f s (no progress for %.1f s) - getting out to walk back",
                                     bot.name, feet.x, feet.z, outsideFor, noProgressFor))
                                 bot.player:ExitVehicle(true)
                                 if not DrivingModule then
@@ -264,13 +264,13 @@ function Bounds.Update(bot, transform, deltaTime, inVehicle)
                             elseif not state.vehicleKeepLogged then
                                 state.vehicleKeepLogged = true
                                 Stats.Add("boundsVehicleKept")
-                                Log.Limited("bounds vehicle kept", string.format("%s's vehicle is driving back into the combat area from [%.1f, %.1f] (%.0f m to the inside spot) - crew stays aboard",
+                                Log.Notice(string.format("%s's vehicle is driving back into the combat area from [%.1f, %.1f] (%.0f m to the inside spot) - crew stays aboard",
                                     bot.name, feet.x, feet.z, dist))
                             end
                         end
                     elseif state.outside and state.outsideSince and now - state.outsideSince > VEHICLE_EXIT_AFTER then
                         Stats.Add("boundsVehicleExits")
-                        Log.Limited("bounds vehicle exit", string.format("%s's vehicle stuck outside the combat area at [%.1f, %.1f] for %.0f s - getting out to walk back",
+                        Log.Notice(string.format("%s's vehicle stuck outside the combat area at [%.1f, %.1f] for %.0f s - getting out to walk back",
                             bot.name, feet.x, feet.z, now - state.outsideSince))
                         bot.player:ExitVehicle(true)
                         if not DrivingModule then

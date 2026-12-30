@@ -316,6 +316,7 @@ function Bot:Update(deltaTime, soldier, alive)
                 if self.untrackedVehicle > 4 then
                     self.untrackedVehicle = 0.0
                     self.wantsVehicle = false
+                    Log.Notice(string.format("%s: in a vehicle it could not take over for 4 s - getting out", self.name))
                     self.player:ExitVehicle(true)
                 end
             end
