@@ -836,13 +836,14 @@ function Round.Report(now, bots, elapsed)
     local counts = { Waiting=0, OnPlane=0, FreeFall=0, Parachuting=0, Alive=0, Downed=0 }
     local rotating, outside, aircraft = 0, 0, 0
     local edge, stopped, noGoal, exploring = 0, 0, 0, 0
-    local armed, moving, held, approaching = 0, 0, 0, 0
+    local armed, empty, moving, held, approaching = 0, 0, 0, 0, 0
     for id in pairs(transports) do if id ~= "route" then aircraft += 1 end end
     for _, bot in ipairs(bots) do
         local s = bot.dakar
         if s and counts[s.state] then counts[s.state] += 1 end
         if s and s.state == "Alive" then
-            if s.armed then armed += 1 end
+            if s.armed then armed += 1
+            elseif s.inv and (s.inv.firearms or 0)>0 then empty += 1 end
             if s.walking then moving += 1 end
             if s.branch=="combat hold" then held += 1 end
             if s.item then approaching += 1 end
@@ -884,6 +885,9 @@ function Round.Report(now, bots, elapsed)
         local m = Resources.Metrics()
         log(string.format("Firestorm field: armed=%d moving=%d hold=%d approaching=%d details=%d unknown=%d attempts=%d gains=%d doors=%d heal=%d plate=%d recover=%d",
             armed,moving,held,approaching,m.details,m.unknown,m.attempts,m.confirmed,m.doors,m.heal,m.plate,m.recover))
+        log(string.format("Firestorm pickup: empty=%d gunReads=%d ammoReads=%d hints=%d suppressed=%d unplaced=%d gunTries=%d ammoTries=%d boxes=%d pressed=%d retries=%d noChange=%d gunGains=%d ammoGains=%d blocked=%d",
+            empty,m.gunReads,m.ammoReads,m.hints,m.suppressed,m.unplaced,m.gunTries,m.ammoTries,m.containerTries,
+            m.presses,m.retries,m.timeouts,m.gunGains,m.ammoGains,m.blocked))
     end
     table.clear(peaks)
     worst = 0

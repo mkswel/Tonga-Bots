@@ -553,7 +553,7 @@ end
 -- Context-aware personal space (1.35 m doorways, 2.5 m streets, 3.2 m live fire lines) to stop urban clumping and
 -- teammate line-of-fire blocking without jamming narrow doors.
 function Bot:ApplySeparation(transform, alive)
-    if self.action.interact or (self.revive and self.revive.started) or Build.Busy(self)
+    if self.action.interact or (self.dakar and self.dakar.precise) or (self.revive and self.revive.started) or Build.Busy(self)
         or Melee.IsLocked(self)
         or self.move.prone or (self.cover and self.cover.active and self.cover.stay > 0)
         or self.order.kind == "stop" then
@@ -845,8 +845,10 @@ function Bot:ApplyInput()
         self:SetLevel(cmEIA, (action.countermeasure or action.selfRepair) and 1 or 0)
     end
     self:SetLevel(EntryInputActionEnum.EIAToolbox, action.toolbox and 1 or 0)
-    -- An MCOM's arm / defuse reads EIAInteract alone.
+    local pickupEdge = action.interact and self.dakar and self.dakar.pickupHeld
+        and self.sentLevels[EntryInputActionEnum.EIAInteract]~=1
     self:SetLevel(EntryInputActionEnum.EIAInteract, action.interact and 1 or 0)
+    if pickupEdge then Field.Pressed(self) end
     self:SetLevel(EntryInputActionEnum.EIASelectWeapon1, action.selectWeapon == 1 and 1 or 0)
     self:SetLevel(EntryInputActionEnum.EIASelectWeapon2, action.selectWeapon == 2 and 1 or 0)
     -- (Plane bomb/rocket racks can sit on weapon slots 3, 4, or 5 depending on loadout/specialization.)

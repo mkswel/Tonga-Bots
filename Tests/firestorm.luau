@@ -431,6 +431,27 @@ do
     end
     assert(servedCount==59)
     print("PASS 59 independent claims, stale pickup removal and bounded short path requests")
+    index.Reset()
+    sets.ServerInteractionEntity={
+        {transform=tf(2,0),isEnabled=true,data={Is=yes,FriendlyTextSid="ID_PICKUP_WEAPON"}},
+        {transform=tf(3,0),isEnabled=false,data={Is=yes,FriendlyTextSid="ID_PICKUP_AMMO"}},
+        {transform=tf(4,0),isEnabled=true,data={Is=yes,EnemyTextSid="ID_SWAP_PICKUP_WEAPON"}}}
+    sets.ServerDakarInteractionEntity={
+        {transform=tf(5,0),data={Is=yes,InteractionStringId="DAKAR_PICKUP_AMMO"}},
+        {transform=tf(6,0),isEnabled=false,data={Is=yes,InteractionStringId="DAKAR_PICKUP_WEAPON"}}}
+    loot[1]={transform=tf(7,0),data={Is=no,LootType="LootPickupType_Sidearm",OverrideInteractionDuration=1.25}}
+    loot[2]={transform=tf(8,0),data={Is=no,LootType=0,SuppressPickupOnInteract=true}}
+    loot[3]={data={Is=no,LootType=0}}
+    loot[4]={transform=tf(9,0),data={Is=function(_,k) return k=="ArmorVestLootItemEntityData" end}}
+    for tick=0,12 do index.Update(tick*0.1,0) end
+    local m=index.Metrics()
+    assert(m.hints==2 and m.suppressed==1 and m.unplaced==1)
+    assert(m.gunReads==2 and m.ammoReads==1 and m.details==4)
+    local function nearest() return index.Nearby({},pos,2,function() return 0 end,yes) end
+    assert(nearest().kind=="weapon" and nearest().kind=="ammo")
+    local pistol=nearest()
+    assert(pistol.kind=="sidearm" and pistol.hold==1.25 and nearest().kind=="vest" and not nearest())
+    print("PASS explicit pickup hints, disabled/swap/suppressed filters, hold duration, invalid positions")
     env.EntityManager = nil
     start(bots)
     lead.dakar.state = "Alive"

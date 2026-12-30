@@ -8,22 +8,47 @@ local CELL, MAX_DETAILS = 32, 2048
 -- return its symbolic name. Unknown metadata is never treated as a gun.
 local types = { [0]="weapon", "gadget", "health", "armor", "ammo", "sidearm",
     "melee", "throwable", "backpack", "vest", "group" }
-local function itemKind(entity)
+local function optional(data,key)
+    return data[key]
+end
+
+local function readLoot(entity)
     local raw = entity.data
     if not raw then return "unknown" end
-    if raw:Is("ArmorVestLootItemEntityData") then return "vest" end
     local data = LootItemEntityData and LootItemEntityData(raw) or raw
+    local hasDuration,hold = pcall(optional,data,"OverrideInteractionDuration")
+    if not hasDuration then hold=nil end
+    local ok,skip = pcall(optional,data,"SuppressPickupOnInteract")
+    if ok and (skip==true or skip==1) then return nil,nil,true end
+    if raw:Is("ArmorVestLootItemEntityData") then return "vest",hold end
     local value = data.LootType
-    if type(value) == "number" and types[value] then return types[value] end
-    local symbol = string.lower(tostring(value or "")):match("lootpickuptype_(%a+)")
-    if symbol == "armorvest" then return "vest" end
-    for _,kind in pairs(types) do if kind == symbol then return kind end end
-    local name = string.lower(tostring(data.LootGroupNameSid or ""))
-    if name:find("armorvest",1,true) then return "vest" end
-    for _,kind in pairs(types) do
-        if kind ~= "group" and name:find(kind,1,true) then return kind end
+    local kind = type(value)=="number" and types[value] or nil
+    if not kind then
+        local symbol = string.lower(tostring(value or "")):match("lootpickuptype_(%a+)")
+        if symbol == "armorvest" then kind = "vest" end
+        for _,name in pairs(types) do if name==symbol then kind=name end end
     end
-    return "unknown"
+    if not kind then
+        local name = string.lower(tostring(data.LootGroupNameSid or ""))
+        if name:find("armorvest",1,true) then kind = "vest" end
+        for _,v in pairs(types) do
+            if not kind and v~="group" and name:find(v,1,true) then kind=v end
+        end
+    end
+    return kind or "unknown",hold
+end
+
+-- Some map assets identify the pickup via an interaction hint. Restrict
+-- this fallback to explicit loot prompts, never an arbitrary use button.
+local function pickupHint(value)
+    local text = string.lower(tostring(value or "")):gsub("[^a-z0-9]","")
+    if not text:find("pickup",1,true) or text:find("swap",1,true) then return nil end
+    if text:find("armorvest",1,true) then return "vest" end
+    for _,kind in pairs(types) do
+        if kind~="group" and text:find(kind,1,true) then return kind end
+    end
+    if text:find("loot",1,true) then return "unknown" end
+    return nil
 end
 
 local function cellKey(x,z)
@@ -32,7 +57,7 @@ end
 
 -- Keep exact horizontal AND vertical positions for the final approach.
 -- The strategic 60 m index alone loses every item behind the first one.
-local function detail(at, kind, scan, now)
+local function detail(at, kind, scan, now, hold)
     local cell = cellKey(math.floor(at.x/CELL),math.floor(at.z/CELL))
     local id = string.format("%s/%d/%d/%d",kind,math.floor(at.x*2),math.floor(at.y*2),math.floor(at.z*2))
     local bucket = cells[cell]
@@ -52,8 +77,13 @@ local function detail(at, kind, scan, now)
         cells[cell] = cells[cell] or {}
         cells[cell][id] = item
     end
-    item.seen, item.expires = scan.pass, now+45
+    -- A vest or hint can also appear in the general iterator. Refresh the
+    -- same reservation against the iterator that actually supplied it.
+    item.at,item.scan,item.seen,item.expires = at,scan,scan.pass,now+45
+    if type(hold)=="number" and hold>0 and hold<=5 then item.hold=hold end
     metrics.details += 1
+    if kind=="weapon" or kind=="sidearm" then metrics.gunReads += 1 end
+    if kind=="ammo" then metrics.ammoReads += 1 end
     if kind == "unknown" then metrics.unknown += 1 end
 end
 
@@ -116,15 +146,21 @@ local function interaction(entity)
         if special(gameData.FriendlyTextSid) or special(gameData.EnemyTextSid) then
             return it.transform, 3
         end
+        local kind = pickupHint(gameData.FriendlyTextSid) or pickupHint(gameData.EnemyTextSid)
+        if kind then return it.transform, 1, kind end
     end
     return nil
 end
 
 local function dakar(entity)
+    local ok,enabled = pcall(optional,entity,"isEnabled")
+    if ok and enabled==false then return end
     local data = DakarInteractionEntityData and entity.data
-    if data and data:Is("DakarInteractionEntityData")
-        and special(DakarInteractionEntityData(data).InteractionStringId) then
-        return entity.transform, 3
+    if data and data:Is("DakarInteractionEntityData") then
+        local info = DakarInteractionEntityData(data)
+        if special(info.InteractionStringId) then return entity.transform,3 end
+        local kind = pickupHint(info.InteractionStringId)
+        if kind then return entity.transform,1,kind end
     end
     return nil
 end
@@ -144,7 +180,9 @@ end
 
 function Resources.Reset()
     cells, ring, writeAt = {}, {}, 0
-    metrics = {details=0,unknown=0,attempts=0,confirmed=0,doors=0,heal=0,plate=0,recover=0}
+    metrics = {details=0,unknown=0,attempts=0,confirmed=0,doors=0,heal=0,plate=0,recover=0,
+        gunReads=0,ammoReads=0,suppressed=0,hints=0,unplaced=0,gunTries=0,ammoTries=0,
+        containerTries=0,presses=0,retries=0,timeouts=0,gunGains=0,ammoGains=0,blocked=0}
     sites, cursor, nextRead, count, errors = {}, 0, 0, 0, 0
     scans = {
         {kind="ServerCapturePointEntity", read=capture, at=0},
@@ -157,16 +195,29 @@ function Resources.Reset()
     for _,scan in ipairs(scans) do scan.pass,scan.completed = 1,0 end
 end
 
-local function record(tf, rank, now, scan, entity)
+local function record(tf, rank, now, scan, entity, hint)
     local at = tf and tf.trans
     if not at or math.abs(at.x) > 32000 or math.abs(at.z) > 32000
-        or at.y < -150 or at.y > 800 or (at.x == 0 and at.z == 0) then return end
+        or at.y < -150 or at.y > 800 or (at.x == 0 and at.z == 0) then
+        if rank==1 then metrics.unplaced += 1 end
+        return
+    end
     if rank == 1 then
-        local ok,kind = pcall(itemKind,entity)
-        if scan.kind == "ServerArmorVestLootItemEntity" then kind,ok = "vest",true end
-        if not ok then kind = "unknown" end
+        local kind,hold
+        if hint then
+            kind = hint
+            metrics.hints += 1
+        else
+            local ok,value,duration,suppress = pcall(readLoot,entity)
+            if ok and suppress then
+                metrics.suppressed += 1
+                return
+            end
+            kind,hold = ok and value or "unknown",duration
+            if scan.kind == "ServerArmorVestLootItemEntity" then kind="vest" end
+        end
         if kind ~= "melee" and kind ~= "group" then
-            detail(at,kind,scan,now)
+            detail(at,kind,scan,now,hold)
             -- Promote a cluster on the same floor without an extra
             -- entity sweep. Count each item once per iterator pass.
             local key = string.format("%d/%d/%d",math.floor(at.x/16),math.floor(at.y/3),math.floor(at.z/16))
@@ -219,8 +270,8 @@ local function scanBatch(scan, now)
             break
         end
         if entity.isValid ~= false then
-            local tf, rank = scan.read(entity)
-            if tf then record(tf, rank, now, scan, entity) end
+            local tf, rank, hint = scan.read(entity)
+            if rank then record(tf, rank, now, scan, entity, hint) end
         end
     end
 end
@@ -233,7 +284,7 @@ function Resources.Update(now, pressure)
         local scan = scans[cursor]
         if now >= scan.at then
             if not pcall(scanBatch, scan, now) then
-            scan.density,scan.densityCount = nil,0
+                scan.density,scan.densityCount = nil,0
                 scan.iterator, scan.at = nil, now+30
                 errors += 1
             end

@@ -17,6 +17,10 @@ local function rounds(w)
     return math.max(0,w.primaryAmmo)+math.max(0,w.secondaryAmmo or 0)
 end
 
+local function dataName(d)
+    return d.Name or d.name
+end
+
 local function weaponName(w)
     local d = w.data
     if d and d:Is("ArmorPlateData") then return "ArmorPlate" end
@@ -29,6 +33,10 @@ local function weaponName(w)
         if shot and shot.ProjectileData and shot.ProjectileData:Is("MissileEntityData") then
             return "Launcher_AntiTank"
         end
+        if shot and shot.ProjectileData and shot.ProjectileData:Is("BulletEntityData") then
+            local ok,name = pcall(dataName,d)
+            return ok and name or "Firearm", true
+        end
     end
     return d and (d.Name or d.name) or w.name
 end
@@ -38,7 +46,7 @@ local function inspect(bot, list, now)
     local inv = s.inv
     inv.nextRead = now + 0.36 + bot.player.id%7*0.025
     inv.gadget, inv.throwable, inv.plate, inv.medicine = 0,0,nil,nil
-    local total = 0
+    local total,firearms = 0,0
     bot.loadoutNames = bot.loadoutNames or {}
     for slot=0,8 do
         if slot==7 then continue end
@@ -46,8 +54,9 @@ local function inspect(bot, list, now)
         local n = rounds(w)
         total += n
         if w and (inv.data[slot] ~= w.data or not inv.checked[slot]) then
-            local ok,name = pcall(weaponName,w)
+            local ok,name,bullet = pcall(weaponName,w)
             inv.data[slot],inv.checked[slot] = w.data,true
+            inv.bullet[slot] = ok and bullet==true
             bot.loadoutNames[slot] = ok and type(name)=="string" and name or nil
             if bot.combat.weaponInfo then bot.combat.weaponInfo[slot] = nil end
             if bot.antiTank and (slot==2 or slot==5) then bot.antiTank.missile = nil end
@@ -56,7 +65,9 @@ local function inspect(bot, list, now)
             end
         elseif not w and inv.checked[slot] then
             inv.data[slot], inv.checked[slot], bot.loadoutNames[slot] = nil,nil,nil
+            inv.bullet[slot] = nil
         end
+        if slot<=1 and w and (n>0 or inv.bullet[slot]) then firearms += 1 end
         if n>0 and slot>1 then
             local name = string.lower(bot.loadoutNames[slot] or ""):gsub("[^a-z0-9]","")
             if name:find("armorplate",1,true) or name:find("armourplate",1,true) then
@@ -67,20 +78,26 @@ local function inspect(bot, list, now)
             elseif slot==2 or slot==5 then inv.gadget += n end
         end
     end
-    inv.total = total
+    inv.total,inv.firearms = total,firearms
     if inv.ammoAtPickup and inv.rounds<inv.ammoAtPickup then inv.ammoAtPickup=nil end
     local attempt = s.pending
     if attempt then
-        if total>attempt.total or inv.guns>attempt.guns then
-            Resources.Metrics().confirmed += 1
+        local newGun = firearms>attempt.firearms
+        local moreAmmo = inv.rounds>attempt.rounds
+        if attempt.pressed and (newGun or moreAmmo or total>attempt.total) then
+            local m = Resources.Metrics()
+            m.confirmed += 1
+            if newGun then m.gunGains += 1 end
+            if moreAmmo then m.ammoGains += 1 end
             local kind = attempt.item.kind
             attempt.item.blocked = now+65
             s.cool[kind] = now+45
             if kind=="armor" then s.plateUntil = now+12 end
-            if kind=="ammo" then inv.ammoAtPickup = inv.rounds end
+            if kind=="ammo" and moreAmmo then inv.ammoAtPickup = inv.rounds end
             if kind=="vest" or kind=="backpack" then s.cool[kind] = math.huge end
             s.pending = nil
         elseif now>=attempt.untilAt then
+            if attempt.pressed then Resources.Metrics().timeouts += 1 end
             s.pending = nil
         end
     end
@@ -88,8 +105,9 @@ end
 
 function Field.Prepare(bot,soldier,now)
     local s = bot.dakar
+    s.precise,s.pickupHeld = false,false
     if not s.inv then
-        s.inv,s.cool = {nextRead=0,data={},checked={}},{}
+        s.inv,s.cool = {nextRead=0,data={},checked={},bullet={}},{}
         s.fieldAt = now+bot.player.id%11*0.035
     end
     local inv = s.inv
@@ -98,7 +116,8 @@ function Field.Prepare(bot,soldier,now)
     -- Recheck on firing/selection and pending pickup transitions.
     local wc = soldier.weaponsComponent
     local current = wc and wc.currentWeaponSlot
-    if now>=inv.nextRead or current~=inv.current or (not wc and s.armed) or
+    if now>=inv.nextRead or current~=inv.current or (not wc and s.armed)
+        or (s.pending and now>=s.pending.untilAt) or
         (s.armed and current==inv.wanted and rounds(wc and wc.currentWeapon)==0) then
         local list = wc and wc.weapons
         local a,b = rounds(list and list[1]),rounds(list and list[2])
@@ -120,9 +139,10 @@ local function score(s,kind,now)
     local inv = s.inv
     if (s.cool[kind] or 0)>now then return end
     if kind=="weapon" or kind=="sidearm" then
-        if not s.armed then return -2400 end
+        if not s.armed and inv.firearms==0 then return -2400 end
         return
     elseif kind=="ammo" then
+        if inv.firearms>0 and inv.rounds==0 then return -2800 end
         if not inv.ammoAtPickup and inv.rounds<60 then return -400 end
     elseif kind=="health" then
         if not inv.medicine then return inv.health<0.75 and -1400 or -100 end
@@ -145,7 +165,11 @@ local function release(s,now,delay)
         if delay then item.blocked = math.max(item.blocked or 0,now+delay) end
     end
     s.item,s.door,s.usingAt,s.approach,s.best,s.approachAt,s.sent = nil,nil,nil,nil,nil,nil,nil
-    s.reachAt,s.obstructed = nil,nil
+    s.reachAt,s.obstructed,s.alignedAt,s.backOut,s.retryApproach,s.entry = nil,nil,nil,nil,nil,nil
+    s.precise,s.nearDeadline,s.holdUntil,s.checkedFeet,s.pickupHeld = nil,nil,nil,nil,nil
+    -- Despawning the object can precede the weapon component update.
+    -- Keep only an input actually sent, until its original deadline.
+    if s.pending and not s.pending.pressed then s.pending=nil end
     s.fieldAt = now+0.35
     s.resetNavigation = true
 end
@@ -153,6 +177,85 @@ end
 local function canGo(bot,feet,point,now)
     return Round.CanRoam(feet,point,now)
         and not Game:IsOutsideCombatArea(point,bot.player.teamId) and not Water.IsDeep(point)
+end
+
+-- The input bridge caches held levels. Count a real rising edge only
+-- after SetLevel, separately from the decision and inventory observation.
+function Field.Pressed(bot)
+    local pending = bot.dakar.pending
+    if pending and not pending.pressed then
+        pending.pressed = true
+        Resources.Metrics().presses += 1
+    end
+end
+
+local function startUse(s,item,now)
+    local inv,m = s.inv,Resources.Metrics()
+    local minimum = s.retryApproach and 1.25 or 0.55
+    local duration = item.kind=="container" and 3.5 or math.max(minimum,(item.hold or 0)+0.18)
+    s.sent,s.holdUntil = true,now+duration
+    s.pending = {item=item,total=inv.total,firearms=inv.firearms,rounds=inv.rounds,
+        untilAt=s.holdUntil+0.55}
+    m.attempts += 1
+    if item.kind=="weapon" or item.kind=="sidearm" then m.gunTries += 1
+    elseif item.kind=="ammo" then m.ammoTries += 1
+    elseif item.kind=="container" then m.containerTries += 1 end
+    inv.nextRead = now+0.15
+    s.cool[item.kind] = now+12
+end
+
+-- Airborne's fetchers finish on foot and step off after a miss. Dakar
+-- also needs an aligned interact edge. Approach from the clear side,
+-- release the button between attempts and never assume touching grants loot.
+local function obstructed(s,feet,p,now)
+    s.reachAt,s.checkedFeet = now+0.35,feet
+    s.obstructed = Perception.IsSightBlocked(feet+vector.create(0,1.5,0),p+vector.create(0,0.14,0))
+    if s.obstructed then Resources.Metrics().blocked += 1 end
+    return s.obstructed
+end
+
+local function useNearby(bot,tf,now,dt,item,d,dy)
+    local s,p,feet = bot.dakar,item.at,tf.trans
+    local dx,dz = p.x-feet.x,p.z-feet.z
+    local f = tf.forward
+    local length = f and math.sqrt(f.x^2+f.z^2) or 0
+    local facing = length>0 and d>0.04 and (dx*f.x+dz*f.z)/(length*d) or 0
+    local container = item.kind=="container"
+    s.precise = true
+    s.nearDeadline = s.nearDeadline or now+4
+    bot.move.sprint,bot.move.prone,bot.wantCrouch = false,false,false
+    Steering.Face(bot,tf,dx,dz,dt)
+    bot.steer.viewPitch = math.clamp(math.atan2(dy-1.48,math.max(0.15,d)),-1.4,0.75)
+    local desired = container and 1.35 or (s.retryApproach and 0.55 or 1.02)
+    if not s.sent and (d>desired or d<0.28 or facing<0.975) then
+        s.alignedAt = nil
+        if d<0.28 then
+            bot.move.forward = -0.35
+        elseif facing>0.82 and d>desired then
+            bot.move.forward = d>1.5 and 0.65 or 0.35
+        end
+        if now>=s.nearDeadline then release(s,now,8) end
+        return "owned","Firestorm walk to loot"
+    end
+    s.alignedAt = s.alignedAt or now
+    s.usingAt = now
+    if not s.sent and now-s.alignedAt>=0.15 then
+        -- A door or another object may have moved during alignment.
+        if obstructed(s,feet,p,now) then
+            s.usingAt,s.alignedAt = nil,nil
+            return "owned","Firestorm loot blocked"
+        end
+        startUse(s,item,now)
+    end
+    if s.pending and now<s.holdUntil then
+        if facing>=0.94 and d<=desired+0.25 then
+            bot.action.interact,s.pickupHeld = true,true
+        else
+            -- Never re-press on the spot after losing the aim lock.
+            s.holdUntil = now
+        end
+    end
+    return "owned","Firestorm pickup"
 end
 
 local function pickup(bot,tf,now,dt)
@@ -175,38 +278,61 @@ local function pickup(bot,tf,now,dt)
     item.reserved = now+2
     local d = flat(feet,p)
     local dy = p.y-feet.y
-    local close = d<1.65 and math.abs(dy)<1.45
-    if close and not s.usingAt and now>=(s.reachAt or 0) then
-        s.reachAt = now+0.6
-        s.obstructed = Perception.IsSightBlocked(feet+vector.create(0,1.3,0),p+vector.create(0,0.35,0))
+    if s.sent and not s.pending then
+        local retryable = item.kind=="weapon" or item.kind=="sidearm" or item.kind=="ammo"
+            or (item.kind=="unknown" and not s.armed)
+        if not retryable or s.retryApproach or d>2.5 then
+            release(s,now,25)
+            return
+        end
+        s.sent,s.usingAt,s.pending,s.alignedAt,s.nearDeadline = nil,nil,nil,nil,nil
+        s.backOut,s.stallAt = now+1.7,now
+    end
+    if s.backOut then
+        if d<1.95 and now<s.backOut then
+            s.precise = true
+            -- Retrace the clear approach if there is one. Do not back
+            -- through unknown geometry or off a ledge.
+            if not s.entry then
+                if not Round.LocalSlot(s,now) then return "owned","Firestorm release" end
+                local dir = (feet-p)/math.max(0.1,d)
+                local probe = p+vector.create(dir.x*2.4,0,dir.z*2.4)
+                local back = NavMesh:IsAvailable() and NavMesh:Snap(probe)
+                if not back or flat(back,p)<2 or flat(back,p)>3 or math.abs(back.y-feet.y)>0.8
+                    or not canGo(bot,feet,back,now)
+                    or Perception.IsSightBlocked(feet+vector.create(0,1,0),back+vector.create(0,1,0)) then
+                    release(s,now,12)
+                    return
+                end
+                s.entry = back
+            end
+            -- A mesh waypoint this close can already count as reached.
+            -- Face away from the safe return point and back up directly.
+            local dx,dz = feet.x-s.entry.x,feet.z-s.entry.z
+            Steering.Face(bot,tf,dx,dz,dt)
+            if tf.forward.x*dx+tf.forward.z*dz>0.85*flat(feet,s.entry) then
+                bot.move.forward = -0.7
+            end
+            return "owned","Firestorm step back"
+        elseif d<1.95 then
+            release(s,now,12)
+            return
+        end
+        Resources.Metrics().retries += 1
+        s.retryApproach = true
+        s.backOut,s.reachAt,s.approachAt,s.stallAt = nil,nil,nil,now
+        s.resetNavigation = true
+    end
+    local close = d<=3.25 and math.abs(dy)<1.45
+    if close and (now>=(s.reachAt or 0) or (s.checkedFeet and flat(feet,s.checkedFeet)>0.65)) then
+        obstructed(s,feet,p,now)
+        if s.obstructed then s.entry = nil end
+        if d>=2.15 and not s.obstructed and canGo(bot,feet,feet,now) then s.entry=feet end
     end
     if close and not s.obstructed then
-        local dx,dz = p.x-feet.x,p.z-feet.z
-        Steering.Face(bot,tf,dx,dz,dt)
-        bot.steer.viewPitch = math.clamp(math.atan2(dy-1.3,math.max(0.2,d)),-1.35,0.75)
-        s.usingAt = s.usingAt or now
-        local elapsed = now-s.usingAt
-        if elapsed < (item.kind=="container" and 3.5 or 1.05) then
-            if elapsed>=0.18 then
-                if not s.sent then
-                    s.sent = true
-                    s.pending = {item=item,total=s.inv.total,guns=s.inv.guns,untilAt=now+(item.kind=="container" and 4 or 2)}
-                    Resources.Metrics().attempts += 1
-                    s.inv.nextRead = now+0.25
-                    s.cool[item.kind] = now+12
-                end
-                bot.action.interact = true
-            end
-            return "owned","Firestorm pickup"
-        end
-        -- Allow time for the server to remove a consumed entity. Never
-        -- keep exchanging the two weapons dropped at the same location.
-        local kind = item.kind
-        s.cool[kind] = math.max(s.cool[kind] or 0, now+(kind=="unknown" and 4 or 12))
-        if kind=="armor" then s.plateUntil = now+12 end
-        release(s,now,35)
-        return
+        return useNearby(bot,tf,now,dt,item,d,dy)
     end
+    s.alignedAt = nil
     if not s.best or d<s.best-0.8 then s.best,s.stallAt = d,now end
     if now-s.stallAt>5 then
         release(s,now,16)
@@ -222,7 +348,7 @@ local function pickup(bot,tf,now,dt)
             if door then
                 local side = (feet.x-door.x)*door.fx + (feet.z-door.z)*door.fz
                 local inside = (p.x-door.x)*door.fx + (p.z-door.z)*door.fz
-                if side*inside<0 and flat(feet,door.position)<d+6 then
+                if (side*inside<0 or s.obstructed) and flat(feet,door.position)<d+8 then
                     s.door = door.position
                     Resources.Metrics().doors += 1
                 end
@@ -382,6 +508,7 @@ end
 function Field.Cancel(bot,now)
     local s = bot.dakar
     if s.item then release(s,now) end
+    s.pending = nil
     s.use,s.hunt,s.follow,s.still,s.idleAt = nil,nil,nil,nil,nil
 end
 
@@ -389,6 +516,10 @@ end
 -- holds. Recovery is tied to displacement, independent of target changes.
 function Field.Progress(bot,feet,now,mode,branch)
     local s,a,m = bot.dakar,bot.action,bot.move
+    if s.item and not s.precise then
+        s.alignedAt,s.usingAt = nil,nil
+        if s.sent or s.backOut then release(s,now,8) end
+    end
     s.branch, s.walking = branch, math.abs(m.forward)+math.abs(m.strafe)>0.1
     if s.rotating or mode=="owned" or a.fire or a.reload or a.throwGrenade
         or a.gadget1 or a.gadget2 or bot.passive or bot.order.kind=="stop" then
