@@ -498,6 +498,21 @@ do
     assert(high.dakar.state=="Alive" and not high.dakar.inAir,"release swimmers to shoreline navigation")
     world.Raycast,world.RaycastHits=originalRay,originalHits
     print("PASS shared landing probes on a ridge, suspended soldier and native swimming")
+    local manager=env.EntityManager
+    local records={{data={instanceGuid="Guid{E6DDA141-DF49-B03A-1B24-26056FE4BA95}"}},
+        {data={instanceGuid="5fb33f98-e1d7-45b0-a7f0-b9e2f25d0590"}},{data={}}}
+    env.EntityManager={GetIterator=function(_,kind)
+        assert(kind=="ServerSoldierEntity")
+        local i=0
+        return {Next=function() i+=1 return records[i] end}
+    end}
+    high.dakarLoadout={native=true,overrides=0,explicitBody=true}
+    ridge[2].dakarLoadout={native=true,overrides=0,teamBody=true}
+    ridge[3].dakarLoadout={native=true,overrides=0}
+    round.Report(215,ridge,0.001)
+    assert(table.concat(logs):find("explicit=1 team=1 spawner=1 dakarBodies=1 standardBodies=1 unknownBodies=1"))
+    env.EntityManager=manager
+    print("PASS separate requested blueprint and observed soldier entity counts")
 end
 
 do
@@ -1071,6 +1086,10 @@ do
         local function request()
             table.clear(parts)
             wc.currentWeaponSlot,wc.currentWeapon=7,part("Melee",1)
+            wc.currentWeapon.GetShootSpace=function()
+                local eye=tf.trans+vector.create(0,1.6,0)
+                return eye,vector.normalize(loose[1].transform.trans-eye)
+            end
             actor.dakar=nil
             start({actor})
             s=actor.dakar
@@ -1084,6 +1103,7 @@ do
             step(2.1)
             assert(down and m.presses==1 and m.taps==1 and m.gunNoSlots==1)
             step(2.2)
+            assert(m.aimRead==1 and m.aimInCone==1 and m.aimCentered==1)
             step(2.4)
             assert(not down and m.presses==1 and m.confirmed==0 and not next(parts))
             return s.pending.item

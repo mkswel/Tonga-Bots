@@ -212,7 +212,8 @@ end
 
 local BotSpawner = {}
 
-local FIRESTORM_MELEE_SLOT = 7 -- WeaponSlot_7
+local DAKAR_SOLDIER = "Gameplay/Characters/Soldiers/MP_Soldier_Dakar"
+local blueprintRejected = false
 
 -- Firestorm has a separate pre-round hangar. A bot PlayerManager slot is not a
 -- deployed player there, so use a loaded human's live soldier as the deployment
@@ -220,6 +221,37 @@ local FIRESTORM_MELEE_SLOT = 7 -- WeaponSlot_7
 local function isFirestormMode()
     local mode = tostring(Game:GetGameMode())
     return mode == "DakarSquad0" or mode == "DakarDuo0" or mode == "DakarSolo0"
+end
+
+-- Class kits and soldier blueprints are separate assets. The latter owns
+-- ExpandedInventory, SoldierSharedAmmo and DropLoot in Firestorm.
+local function lookupDakarSoldier()
+    local data = ResourceManager:SearchForDataContainer(DAKAR_SOLDIER)
+    if data and data:Is("SoldierBlueprint") then return data end
+end
+
+local function dakarBlueprint(plan)
+    if not plan or not plan.nativeDakar or blueprintRejected then return end
+    local ok,blueprint = pcall(lookupDakarSoldier)
+    if ok then return blueprint end
+end
+
+local function createSoldier(bot,transform,blueprint)
+    local player,plan = bot.player,bot.pendingLoadout
+    if blueprint then
+        local ok,soldier = pcall(function() return player:CreateSoldier(blueprint,transform) end)
+        if ok and soldier then
+            plan.explicitBody=true
+            return soldier
+        end
+        -- The normal team spawn remains available on runtimes which do
+        -- not accept a blueprint. Never create two bodies in one attempt.
+        blueprintRejected=true
+        Log.Limited("Dakar blueprint","Firestorm soldier blueprint rejected. Using team selection on the next deployment.")
+        return nil
+    end
+    if plan and plan.nativeDakar then plan.teamBody=true end
+    return player:CreateSoldier(nil,transform)
 end
 
 local function firestormPlayerTransform(player)
@@ -281,6 +313,7 @@ local basePoints, basePointCount = {}, -1 -- (noteBasePoints below)
 
 function BotSpawner.OnLevelLoaded()
     ServerRules.Reset()
+    blueprintRejected=false
     teamSides = {}
     pointsCache, spawnersCache = {}, {}
     basePoints, basePointCount = {}, -1
@@ -1082,14 +1115,18 @@ local function trySquadBeacon(bot, teamId, targets, ashoreHqs, priorityOnly)
     return false, nil, true
 end
 
-local function spawnTransform(bot, hangar)
+local function spawnTransform(bot, hangar, blueprint)
     local player = bot.player
     local teamId = player.teamId
     bot.shipBorneAt = nil -- (set below for a spawn on the HQ ships: Driving's swim ashore)
     bot._pendingSpawnBoat = nil
     if hangar then
         -- Avoid capture points, flags, beacon, frontline and vehicle scans.
-        -- Prefer the game's own team spawn before using the live hangar anchor.
+        -- A team spawner cannot take the explicit inventory-bearing body.
+        if blueprint then
+            local anchor=firestormPlayerTransform(player)
+            if anchor then return anchor, "a Firestorm hangar anchor", false end
+        end
         if nativeSpawn(player, teamSpawners(teamId)) == 0 and player.soldier then
             return nil, "a Firestorm hangar spawner", true
         end
@@ -1437,7 +1474,8 @@ function BotSpawner.SpawnSteps(bot, hangar)
     if not kitOk then
         return false
     end
-    local transform, where, spawned, spawnGuard, frontTargets = spawnTransform(bot, hangar)
+    local blueprint = hangar and dakarBlueprint(bot.pendingLoadout) or nil
+    local transform, where, spawned, spawnGuard, frontTargets = spawnTransform(bot, hangar, blueprint)
     mark = step("spawnSpot", mark)
     if spawned then
         local soldier = bot.player.soldier
@@ -1461,7 +1499,7 @@ function BotSpawner.SpawnSteps(bot, hangar)
         return false
     else
         transform = awayFromOthers(transform, nil, bot.player.teamId, spawnGuard)
-        local soldier = bot.player:CreateSoldier(nil, transform)
+        local soldier = createSoldier(bot,transform,blueprint)
         if not soldier or not bot.player:SpawnSoldierAt(soldier, transform, CharacterPoseType.CharacterPoseType_Stand) then
             Log.Limited("spawn failed", bot.name .. ": CreateSoldier / SpawnSoldierAt failed")
             return false
@@ -1524,7 +1562,7 @@ function BotSpawner.DropFromFlight(bot, route, landing)
     -- sample, but native replacement soldiers must be created at ground
     -- height or BFV drops the player before a body is published.
     local lateral = ((player.id % 7) - 3) * 1.5
-    local base = landing and landing.trans or landing
+    local base = type(landing)=="table" and landing.trans or landing
     local candidates = {}
     local function deep(position)
         local ok, result = pcall(function() return Water and Water.IsDeep and Water.IsDeep(position) end)
@@ -1552,6 +1590,7 @@ function BotSpawner.DropFromFlight(bot, route, landing)
         end
     end
     if not BotSpawner.SelectKit(bot) then return false end
+    local blueprint = dakarBlueprint(bot.pendingLoadout)
     local fallback = candidates[#candidates]
     table.sort(candidates, function(a,b)
         local ao, bo = outside(a), outside(b)
@@ -1566,7 +1605,8 @@ function BotSpawner.DropFromFlight(bot, route, landing)
                 trans = candidate, up = vector.create(0, 1, 0),
                 forward = vector.create(route.dx, 0, route.dz), right = vector.create(route.dz, 0, -route.dx),
             }
-            local ok, soldier = pcall(function() return player:CreateSoldier(nil, transform) end)
+            local ok, soldier = pcall(createSoldier,bot,transform,blueprint)
+            if blueprint and blueprintRejected then return false end
             if ok and soldier then
                 local spawned, result = pcall(function()
                     return player:SpawnSoldierAt(soldier, transform, CharacterPoseType.CharacterPoseType_Stand)

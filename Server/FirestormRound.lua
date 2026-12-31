@@ -989,6 +989,23 @@ function Round.Goal(bot, feet, now, water)
     return s.goal
 end
 
+-- A kit name alone cannot identify the spawned body. Sample only published
+-- server entity data and count both humans and bots without player details.
+local function bodyCounts()
+    local it=EntityManager:GetIterator("ServerSoldierEntity")
+    local dakar,standard,unknown=0,0,0
+    for _=1,80 do
+        local e=it:Next()
+        if not e then break end
+        local data=e.data
+        local id=data and tostring(data.instanceGuid):lower():match("%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x")
+        if id=="e6dda141-df49-b03a-1b24-26056fe4ba95" then dakar+=1
+        elseif id=="5fb33f98-e1d7-45b0-a7f0-b9e2f25d0590" then standard+=1
+        else unknown+=1 end
+    end
+    return dakar,standard,unknown
+end
+
 function Round.Report(now, bots, elapsed)
     worst = math.max(worst or 0, elapsed)
     if not locked or now < nextReport then return end
@@ -999,6 +1016,7 @@ function Round.Report(now, bots, elapsed)
     local armed, empty, moving, held, approaching = 0, 0, 0, 0, 0
     local sampled,components,readable,primary,secondary,placeholders,unknown,rounds = 0,0,0,0,0,0,0,0
     local dakarKits,untouched,meleeHand,meleeLocked,emptyLists,utility,doorOpens = 0,0,0,0,0,0,0
+    local explicitBody,teamBody=0,0
     for id in pairs(transports) do if id ~= "route" then aircraft += 1 end end
     for _, bot in ipairs(bots) do
         local s = bot.dakar
@@ -1008,6 +1026,7 @@ function Round.Report(now, bots, elapsed)
             local plan = bot.dakarLoadout
             if plan and plan.native then
                 dakarKits+=1
+                if plan.explicitBody then explicitBody+=1 elseif plan.teamBody then teamBody+=1 end
                 if plan.overrides==0 then untouched+=1 end
             end
             if bot.meleeOnly then meleeLocked+=1 end
@@ -1079,6 +1098,10 @@ function Round.Report(now, bots, elapsed)
         log(string.format("Firestorm kit: dakar=%d untouched=%d meleeHand=%d meleeLocked=%d emptyLists=%d utility=%d taps=%d gunPaired=%d gunUnverified=%d gunStillThere=%d gunMissing=%d gunUntracked=%d gunHandOnly=%d doorOpens=%d",
             dakarKits,untouched,meleeHand,meleeLocked,emptyLists,utility,m.taps,m.gunPaired,m.gunUnverified,
             m.gunStillThere,m.gunMissing,m.gunUntracked,m.gunHandOnly,doorOpens))
+        local ok,dakar,standard,unknown=pcall(bodyCounts)
+        log(string.format("Firestorm body: explicit=%d team=%d spawner=%d dakarBodies=%d standardBodies=%d unknownBodies=%d aimRead=%d aimInCone=%d aimCentered=%d",
+            explicitBody,teamBody,dakarKits-explicitBody-teamBody,ok and dakar or -1,ok and standard or -1,
+            ok and unknown or -1,m.aimRead,m.aimInCone,m.aimCentered))
     end
     table.clear(peaks)
     worst = 0

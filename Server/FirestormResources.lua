@@ -634,6 +634,7 @@ function Resources.Reset()
         handoffs=0,looseBlocked=0,loosePresses=0,levelChecks=0,levelSeen=0,slotChanges=0,autoGains=0,
         looseChecks=0,looseSeen=0,gunNoList=0,gunNoSlots=0,gunNoChange=0,lootErrors=0,
         gunPaired=0,gunUnverified=0,gunStillThere=0,gunMissing=0,gunUntracked=0,gunHandOnly=0,taps=0,
+        aimRead=0,aimInCone=0,aimCentered=0,
         visualAssets=0,weaponAssets=0,ammoClasses=0,ammoTypes=0,interactionDistances=0,
         interactionAngles=0,interactionDurations=0}
     sites, cursor, nextRead, count, errors = {}, 0, 0, 0, 0

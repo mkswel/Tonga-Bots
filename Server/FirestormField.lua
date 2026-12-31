@@ -91,6 +91,19 @@ local function finishGain(s,attempt,now,openedContainer,gun)
     end
 end
 
+-- Sample the direction the soldier published on the previous simulation
+-- step. Melee weapons do not always publish shoot space. A missing read
+-- must never cancel an otherwise valid attempt.
+local function readDirection(weapon,feet,eyeHeight,aim)
+    local origin,dir=weapon:GetShootSpace()
+    if not origin or not dir or not aim or not feet then return end
+    local eye=feet+vector.create(0,eyeHeight,0)
+    local to=aim-eye
+    local length=vector.magnitude(dir)*vector.magnitude(to)
+    if length<0.01 or vector.magnitude(origin-eye)>1.5 then return end
+    return vector.dot(dir,to)/length
+end
+
 local function inspect(bot, list, now, hand)
     local s = bot.dakar
     local inv = s.inv
@@ -311,6 +324,15 @@ function Field.Prepare(bot,soldier,now)
     local pending = s.pending
     if pending and pending.pressed and not pending.sampled and now>=pending.started+0.08 then
         pending.sampled = true
+        if pending.aim and wc and wc.currentWeapon then
+            local ok,cosine=pcall(readDirection,wc.currentWeapon,pending.feet,s.eyeHeight,pending.aim)
+            if ok and type(cosine)=="number" then
+                local m=Resources.Metrics()
+                m.aimRead+=1
+                if cosine>=math.cos(math.rad(20)) then m.aimInCone+=1 end
+                if cosine>=PICKUP_AIM_COS then m.aimCentered+=1 end
+            end
+        end
         local ok,level = pcall(function()
             local levels = bot.player:GetInputLevels()
             return levels and (levels[EntryInputActionEnum.EIAInteract] or 0)
@@ -545,6 +567,7 @@ local function useNearby(bot,tf,now,dt,item,d)
             return "owned","Firestorm loot blocked"
         end
         startUse(s,item,now)
+        if item.loose then s.pending.aim,s.pending.feet=aim,feet end
     end
     if s.pending and now<s.holdUntil then
         if facing>=threshold and aimed and d<=desired+0.25 then

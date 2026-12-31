@@ -61,6 +61,11 @@ This integration adds the checks needed by the plugin's own class selection and 
   and the permitted melee default in slot 7. It leaves the remaining entries, including objective, squad and
   medical slots, under game control. Only conflicting defaults receive replacements. If all defaults match,
   the plugin skips `ApplyCustomization` and leaves active slot selection to the game.
+- The class kit and soldier blueprint serve different purposes. `MP_Soldier_Dakar` contains the expanded
+  inventory, shared ammo and loot drop components. The hangar and replacement deployment paths request this
+  loaded soldier blueprint through `CreateSoldier`. A missing or incompatible asset leaves selection to the
+  native team spawn. A rejected request ends that attempt and uses team selection on subsequent attempts
+  until the next level. Normal infantry, tanker and pilot deployment keep their original spawn paths.
 
 Infantry, native transport deployment, Firestorm, tanker and pilot paths share the same loadout builder.
 A missing settings API, incomplete settings, missing dependency asset or missing required safe replacement prevents
@@ -107,6 +112,13 @@ short requests. `gunGains` counts observed increases in firearm count, including
 two seconds for removal after inventory gain. `gunUnverified` records gains without that evidence. A temporary
 interaction lock or an index eviction cannot prove removal. On timeouts with unchanged inventory,
 `gunStillThere`, `gunMissing` and `gunUntracked` distinguish a present, removed or uncertain original entity.
+
+`Firestorm body` separates living bots created with an explicit soldier blueprint, team selection or a spawner.
+It also counts the published soldier entity data for all players, including humans. An unsupported entity
+iterator reports -1 and unrecognized assets count as unknown. On each loose interaction, the controller samples
+the held weapon's shoot direction at most once. `aimRead` counts usable directions, `aimInCone` counts those
+within the soldier loot interaction's 20 degree cone and `aimCentered` counts those within one degree.
+This direction is independent of the commanded view. It does not report the game's selected interaction target.
 
 ## Melee-only combat
 

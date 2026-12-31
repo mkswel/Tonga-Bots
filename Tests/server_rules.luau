@@ -489,6 +489,47 @@ do
         'room restrictions survive a later Firestorm deployment')
 end
 print('PASS native Dakar kit selection, no general kit fallback and no persistent melee lock')
+do
+    boot()
+    mode='DakarSolo0'
+    local spawner=host.require('BotSpawner')
+    kit('Gameplay/Kits/CombatRoles/AlliedMedic_Base_Dakar',{[7]={weapon('knife/test',1)}})
+    local path='Gameplay/Characters/Soldiers/MP_Soldier_Dakar'
+    local bp=container('SoldierBlueprint',{Name=path})
+    assets[path]=bp
+    local tf={trans=vector.create(101,0,0),forward=vector.create(1,0,0),up=vector.create(0,1,0),right=vector.create(0,0,1)}
+    players[1]={onlineId=1,soldier={isAlive=true,worldTransform=tf}}
+    host.PlayerManager.GetSoldierSnapshot=function() return {} end
+    modules.Perf.Start=os.clock
+    host.CharacterPoseType={CharacterPoseType_Stand=0}
+    local b,created=bot(1),0
+    function b.player:CreateSoldier(asset,transform)
+        created+=1
+        check(asset==bp,'Firestorm passes the soldier blueprint separately from the kit')
+        return {worldTransform=transform}
+    end
+    function b.player:SpawnSoldierAt(soldier) self.soldier=soldier return true end
+    check(spawner.SpawnSteps(b,true) and created==1 and b.dakarLoadout.explicitBody,
+        'create the inventory-bearing body at the hangar anchor')
+    b.player.soldier=nil
+    b.dakar={state='Waiting'}
+    check(spawner.DropFromFlight(b,{x=0,y=100,z=0,dx=1,dz=0},vector.create(50,0,0))
+        and b.dakarLoadout.explicitBody and created==2,'flight replacement also requests the Dakar body')
+    b.player.soldier=nil
+    b.player.CreateSoldier=function() created+=1 error('unsupported blueprint') end
+    check(not spawner.SpawnSteps(b,true) and created==3 and not b.player.soldier,'one creation attempt on rejection')
+    b.player.CreateSoldier=function(_,asset,transform)
+        created+=1
+        check(asset==nil,'rejected optional argument falls back to game selection')
+        return {worldTransform=transform}
+    end
+    check(spawner.SpawnSteps(b,true) and created==4 and b.dakarLoadout.teamBody,'team selection stays available')
+    b.player.soldier=nil
+    spawner.OnLevelLoaded()
+    assets[path]=container('SoldierEntityData',{})
+    check(spawner.SpawnSteps(b,true) and created==5 and b.dakarLoadout.teamBody,'reject an entity data object as a blueprint')
+    print('PASS native Dakar soldier blueprint, flight replacement and unsupported optional argument')
+end
 print('PASS random filtering, obsolete assets and Firestorm restrictions')
 
 do
