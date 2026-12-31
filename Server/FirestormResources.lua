@@ -14,7 +14,10 @@ end
 
 local INTERACTION_KEYS = {"interactionData","InteractionData","interaction"}
 local INTERACTION_FIELDS = {
-    {"distanceToInteract","DistanceToInteract"},
+    -- BFV loot builds expose the usable radius under either name. The
+    -- objective interaction data uses UseWithinRadius, while some loot
+    -- wrappers expose DistanceToInteract instead.
+    {"distanceToInteract","DistanceToInteract","UseWithinRadius"},
     {"maxLookAtAngle","MaxLookAtAngle"},
     {"interactionDuration","InteractionDuration"},
 }
@@ -89,11 +92,20 @@ local function readLoot(entity)
         local preferred=field[1]=="interactionDuration" and interaction or baseInteraction
         local alternate=preferred==interaction and baseInteraction or interaction
         local fieldOk,fieldValue=pcall(optional,preferred,field[2])
+        if (not fieldOk or fieldValue==nil) and field[3] then
+            fieldOk,fieldValue=pcall(optional,preferred,field[3])
+        end
         if (not fieldOk or fieldValue==nil) and alternate~=preferred then
             fieldOk,fieldValue=pcall(optional,alternate,field[2])
+            if (not fieldOk or fieldValue==nil) and field[3] then
+                fieldOk,fieldValue=pcall(optional,alternate,field[3])
+            end
         end
         if (not fieldOk or fieldValue==nil) and data~=preferred and data~=alternate then
             fieldOk,fieldValue=pcall(optional,data,field[2])
+            if (not fieldOk or fieldValue==nil) and field[3] then
+                fieldOk,fieldValue=pcall(optional,data,field[3])
+            end
         end
         if fieldOk and type(fieldValue)=="number" then metadata[field[1]]=fieldValue end
     end

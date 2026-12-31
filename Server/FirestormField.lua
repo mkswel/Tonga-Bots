@@ -116,9 +116,14 @@ end
 local function pickupDistance(item,retry)
     local distance = item.distanceToInteract
     if type(distance) == "number" and distance > 0 then
-        return math.clamp(distance*0.68,0.8,2.4)
+        -- Use a small inward margin while staying inside the native radius.
+        -- Do not over-close. Several BFV loot interactions reject a soldier
+        -- that is inside the model even though the prompt is visible.
+        return math.clamp(distance-0.35,1.25,2.4)
     end
-    return retry and 0.85 or 1.15
+    -- When a map build hides its interaction metadata, start at a normal
+    -- pickup distance and retry from a closer ring after a missed edge.
+    return retry and 1.25 or 1.75
 end
 
 local function pickupFacing(item)

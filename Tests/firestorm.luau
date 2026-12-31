@@ -17,7 +17,8 @@ local env = setmetatable({ PlayerManager=pm, Game={IsOutsideCombatArea=no}, NavM
 env.SoldierWeaponUnlockAsset=function(value) return value end
 env.LootItemInteractionData=function(value) return {InteractionDuration=value.InteractionDuration} end
 env.InteractionData=function(value)
-    return {DistanceToInteract=value.DistanceToInteract,MaxLookAtAngle=value.MaxLookAtAngle}
+    return {DistanceToInteract=value.DistanceToInteract,UseWithinRadius=value.UseWithinRadius,
+        MaxLookAtAngle=value.MaxLookAtAngle}
 end
 local interactionEntityReads=0
 local function runtimeInteractionEntity(entity)
@@ -546,6 +547,8 @@ do
     loot[2]={transform=tf(10,2),data={Is=no,LootType=4,WeaponClassForAmmo="Assault",
         AmmoType="Rifle",AmmoPickupAmount=30},interactionEntity={data={DistanceToInteract=2.4,
             MaxLookAtAngle=0.75,InteractionDuration=0.9}}}
+    loot[3]={transform=tf(14,2),data={Is=no,LootType=0},interactionEntity={data={UseWithinRadius=2.1,
+        MaxLookAtAngle=0.8,InteractionDuration=0.7}}}
     for tick=0,40 do index.Update(tick*0.1,0) end
     local waterCalls=0
     local gatherer={}
@@ -553,6 +556,9 @@ do
     local dryItem=index.Nearby(gatherer,vector.create(0,10,0),4,function() return 0 end,yes,dry)
     assert(dryItem and dryItem.at.x==10 and dryItem.kind=="ammo")
     assert(dryItem.weaponClassForAmmo=="Assault" and dryItem.ammoType=="Rifle" and dryItem.ammoAmount==30)
+    local radiusItem=index.Nearby(gatherer,vector.create(14,10,0),4,function(_,kind) return kind=="weapon" and 0 or nil end,yes,{IsDeep=function() return false end})
+    assert(radiusItem and radiusItem.distanceToInteract==2.1,
+        "UseWithinRadius should be accepted when DistanceToInteract is absent")
     assert(dryItem.distanceToInteract==2.4 and dryItem.maxLookAtAngle==0.75
         and dryItem.interactionDuration==0.9 and dryItem.hold==0.9,
         string.format("interaction metadata was %s/%s/%s/%s, wrappers=%d", tostring(dryItem.distanceToInteract),
