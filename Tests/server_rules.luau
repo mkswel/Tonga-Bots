@@ -432,7 +432,63 @@ do
         'Dakar starts with both gun slots empty')
     check(not equipped(plan, 8) and not equipped(plan, 10), 'Dakar utility defaults stay under native control')
     check(equipped(plan, 7).Name:find('NoMeleeWeapon'), 'Dakar still enforces the melee rule')
+    local stock = kit('Gameplay/Kits/CombatRoles/AlliedAssault_Base_Dakar', {
+        [0]={assets['Gameplay/Weapons/Common/NoPrimaryWeapon']},
+        [1]={assets['Gameplay/Weapons/Common/NoSecondaryWeapon']},
+        [2]={assets['Gameplay/Weapons/Common/NoGadget1']},
+        [5]={assets['Gameplay/Weapons/Common/NoGadget2']},
+        [6]={assets['Gameplay/Weapons/Common/NoGrenadeWeapon']},
+        [7]={knife}, [8]={legal}, [10]={legal}
+    })
+    local actor=bot(1)
+    local writes=0
+    local soldier={ApplyCustomization=function(_,payload)
+        writes+=1
+        check(#payload.weapons==1 and payload.weapons[1].slot==7,'only restricted melee is replaced')
+    end}
+    plan=loadout.Build(stock,'Assault',true,rules.Get())
+    loadout.Apply(actor,soldier,plan)
+    check(writes==1 and not actor.meleeOnly and not actor.rulesMelee,'disabled melee never forces melee combat')
+    settings.EnableMeleeWeapons=true
+    rules.Reset()
+    plan=loadout.Build(stock,'Assault',true,rules.Get())
+    loadout.Apply(actor,soldier,plan)
+    check(writes==1 and plan.overrides==0 and not plan.customization.activeSlot,'keep native inventory through spawn')
+    check(actor.dakarLoadout.native and not actor.meleeOnly and actor.rulesMelee,'no permanent melee lock')
+    local parts=stock.WeaponTable.UnlockParts
+    parts[8]={SelectableUnlocks={weapon('knife/other',1),knife},DefaultSelectionIndex=1}
+    parts[1]={SelectableUnlocks={legal,assets['Gameplay/Weapons/Common/NoPrimaryWeapon']},DefaultSelectionIndex=1}
+    plan=loadout.Build(stock,'Assault',true,rules.Get())
+    check(plan.overrides==0 and plan.names[7]==knife.Name,'keep allowed defaults at nonzero indices')
+    parts[1].DefaultSelectionIndex=0
+    parts[2]={SelectableUnlocks={assets['Gameplay/Weapons/Common/NoGadget1']}}
+    plan=loadout.Build(stock,'Assault',true,rules.Get())
+    check(plan.overrides==2 and equipped(plan,0).Name:find('NoPrimaryWeapon') and
+        equipped(plan,1).Name:find('NoSecondaryWeapon'),'correct only nonempty or mismatched default slots')
 end
+do
+    local rules,loadout=boot()
+    local spawner=host.require('BotSpawner')
+    local knife=weapon('knife/test',1)
+    local ordinary=kit('Gameplay/Kits/CombatRoles/AlliedSupport_Base',{[7]={knife}})
+    mode='DakarSquad0'
+    local actor=bot(1)
+    check(not spawner.SelectKit(actor) and calls==0,'wait for the Dakar kit during bundle loading')
+    local native=kit('Gameplay/Kits/CombatRoles/AlliedMedic_Base_Dakar',{[7]={knife}})
+    for _,variant in ipairs({'DakarSolo0','DakarDuo0','DakarSquad0'}) do
+        mode=variant
+        check(spawner.SelectKit(actor) and actor.player.selectedKit==native and actor.pendingLoadout.nativeDakar,
+            'only loaded Dakar kits in '..variant)
+        spawner.FinishBoarding(actor,{ApplyCustomization=function() error('unexpected override') end})
+        check(actor.pendingLoadout==nil and actor.dakarLoadout.overrides==0 and not actor.meleeOnly,
+            'transport publication keeps the native kit')
+    end
+    settings.EnableMeleeWeapons=false
+    rules.Reset()
+    check(spawner.SelectKit(actor) and equipped(actor.pendingLoadout,7).Name:find('NoMeleeWeapon'),
+        'room restrictions survive a later Firestorm deployment')
+end
+print('PASS native Dakar kit selection, no general kit fallback and no persistent melee lock')
 print('PASS random filtering, obsolete assets and Firestorm restrictions')
 
 do

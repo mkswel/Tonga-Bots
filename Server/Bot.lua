@@ -138,6 +138,7 @@ function Bot:ForgetLevel()
     self.build, self.idle, self.untrackedVehicle, self.shipBorneFrom, self.shipBorneAt, self._pendingSpawnBoat = nil, nil, nil, nil, nil, nil
     self.boatLandedAt, self.reviveStandWindow, self.planeGunner, self.loadoutNames = nil, nil, nil, nil
     self.pendingLoadout, self.rulesMelee, self.meleeOnly = nil, nil, nil
+    self.dakarLoadout = nil
     self.calm = false
     -- (Clear any developer-test overrides so a mid-test map change never leaves a bot locked.)
     self.passive, self.buildTest, self.vehicleTestDrive = nil, nil, nil

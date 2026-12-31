@@ -56,9 +56,11 @@ This integration adds the checks needed by the plugin's own class selection and 
 - V9 `ApplyCustomization` only replaces supplied slots. Its `removeAllExistingWeapons` and `activeSlot` fields
   do not clear defaults. Explicit empty entries prevent a banned default from surviving soldier creation.
 - The selected melee slot also controls melee input. Empty firearm slots are excluded from automatic gun selection.
-- Firestorm kits ending in `_Dakar` retain the native objective and squad utility entries in slots 8 and 10.
-  The loadout builder skips these slots during customization. The two gun slots start empty, and the server
-  melee rule still applies to slot 7.
+- Solo, Duo and Squad filter for enabled `_Dakar` kits before applying the class preference. Deployment waits
+  if no matching kit has loaded. The builder keeps the kit's original empty entries for slots 0, 1, 2, 5 and 6
+  and the permitted melee default in slot 7. It leaves the remaining entries, including objective, squad and
+  medical slots, under game control. Only conflicting defaults receive replacements. If all defaults match,
+  the plugin skips `ApplyCustomization` and leaves active slot selection to the game.
 
 Infantry, native transport deployment, Firestorm, tanker and pilot paths share the same loadout builder.
 A missing settings API, incomplete settings, missing dependency asset or missing required safe replacement prevents
@@ -70,13 +72,25 @@ deployment. The warning is limited until the settings recover.
 points. Crate interactions give the shared loose-item iterator priority within its existing twelve-entity
 batch. The controller checks the position and availability of selected live entities at most five times a
 second. A consumed weapon drops out of local and strategic navigation without hiding a different gun beside it.
+The 192 strategic destinations include up to 32 gun locations, 16 ammunition locations and 144 other sites.
+An unarmed bot prioritizes a gun. A bot with an empty firearm prioritizes ammunition. Equipped bots retain
+the preference for special sites. Landing probes share a queue so a skipped probe preserves earlier contact
+observations. A stable bot can use a local roof or hillside hit even when the planned landing elevation differs.
 
 [FirestormField.lua](../Server/FirestormField.lua) checks for newly observed drops within eight metres of a
 crate and two metres vertically. A handoff releases the old interaction before aiming at the new target.
 It does not count as a container gain. Confirmation of an opening requires both a disabled crate interaction
-and a new drop. The bot tracks twelve inventory positions and counts ammunition only on guns in slots 0 and 1.
-An empty firearm can be confirmed from its projectile data. Proximity ammo gains require an observed increase
-in ammunition. A delayed inventory read can confirm a pickup after the world entity disappears.
+and a new drop. A bot keeps facing a selected door for up to 1.25 seconds while the native interaction runs.
+Loose items require the body heading to be within three degrees and the commanded view within one degree.
+Instant loose pickups use a 0.20 second press. A closer retry holds for at least 1.25 seconds. Timed interactions
+honor their own duration. Automatic weapon switching pauses during precise interactions and pending reads.
+
+The controller samples slots 0 through 11 and counts ammunition only on guns in slots 0 and 1. The Medic
+kit's additional empty table entry is unused. An empty firearm can be recognized from its projectile data.
+If the array entry is missing, a held weapon with an explicit primary or secondary slot can supply that reading.
+The occupancy mask still describes the original array. Proximity ammo gains require an increase in ammunition.
+A stack that may have ammunition left becomes available again after a short cooldown. All loot comes through
+native interaction or automatic pickup. The controller never installs a weapon from a ground asset.
 
 The eight-second `Firestorm inventory` summary counts living bots with sampled components and lists.
 `primary` and `secondary` include occupied placeholders. `placeholders` and `unknownSlots` count slot entries.
@@ -84,6 +98,15 @@ The eight-second `Firestorm inventory` summary counts living bots with sampled c
 respectively. `gunNoList` and `gunNoSlots` count firearm presses without a readable weapon list or without
 either slot object in a readable list. `gunNoChange` counts expired firearm attempts. These event counters,
 `handoffs`, `slotChanges` and `autoGains` accumulate over the round.
+
+`Firestorm kit` reports living bots with a selected Dakar kit (`dakar`), unchanged defaults (`untouched`),
+slot 7 in hand (`meleeHand`), melee pursuit enabled (`meleeLocked`), empty readable arrays (`emptyLists`)
+and objective or squad entries (`utility`). `doorOpens` counts actual door state changes and `taps` counts
+short requests. `gunGains` counts observed increases in firearm count, including `gunHandOnly` readings.
+`gunPaired` also requires the original live entity to become invalid or explicitly consumed. The check allows
+two seconds for removal after inventory gain. `gunUnverified` records gains without that evidence. A temporary
+interaction lock or an index eviction cannot prove removal. On timeouts with unchanged inventory,
+`gunStillThere`, `gunMissing` and `gunUntracked` distinguish a present, removed or uncertain original entity.
 
 ## Melee-only combat
 

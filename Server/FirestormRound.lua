@@ -6,7 +6,7 @@ local EXIT_START, EXIT_END = 20, 50
 local phase, locked, plans, zone, route, planes, stats
 local nextRead, nextReport, nextBoard, nextExit, flightAt, lastFlight
 local log, load, worst, lastZone, lastSignal, previousRoute, movingAt, flightVehicle
-local transports, nextTerrain, nextAirRay, hasGround, peaks, priority
+local transports, nextTerrain, groundBudget, hasGround, peaks, priority
 local function peak(key, start)
     peaks[key] = math.max(peaks[key] or 0, (os.clock()-start)*1000)
 end
@@ -40,7 +40,7 @@ local function takeSlot(q, s, now)
     if not seen[s] then table.insert(waiting,s) end
     seen[s] = now
     if now < q.at then return false end
-    while waiting[1] and now-seen[waiting[1]] > 0.35 do
+    while waiting[1] and now-seen[waiting[1]] > (q.expiry or 0.35) do
         seen[table.remove(waiting,1)] = nil
     end
     if waiting[1] ~= s then return false end
@@ -60,14 +60,16 @@ function Round.Reset(bots, notice, over)
     nextRead, nextReport, nextBoard, nextExit = 0, 0, 0, 0
     log, load, worst, lastZone, lastSignal = notice, 0, 0, nil, nil
     flightAt, lastFlight, previousRoute, movingAt, flightVehicle = nil, nil, nil, nil, nil
-    transports, nextTerrain, nextAirRay, hasGround, peaks = {}, 0, 0, false, {}
+    transports, nextTerrain, hasGround, peaks = {}, 0, false, {}
+    groundBudget = budget(0.02)
+    groundBudget.expiry = 0.85
     Resources.Reset()
     priority, roundAt = nil, nil
     searchBudget, rotationBudget, upgradeBudget = budget(0.025), budget(0.02), budget(0.05)
     localBudget = budget(0.02)
     stats = { shore=0, assignments=0, visits=0, detours=0, boarded=0, refused=0, attempts=0, exits=0, jumps=0, drops=0, dropRetries=0, dropFailures=0, landed=0,
         safe=0, blocked=0, sea=0, invalidArea=0, nativeExits=0, waterLandings=0, airResources=0, airLosses=0, missing=0, airRays=0, failedPath=0, offMesh=0, outside=0, wet=0,
-        chutes=0, eliminated=0, snaps=0, misses=0, reads=0, stalled=0 }
+        chutes=0, eliminated=0, snaps=0, misses=0, reads=0, stalled=0, localGround=0 }
     if notice then transition(over and "RoundOver" or "Loading") end
 end
 
@@ -405,6 +407,7 @@ end
 
 local function falling(s, now)
     s.state, s.left, s.checkAt = "FreeFall", now, now + 0.4
+    s.contact,s.y,s.at,s.fast,s.settledAt = 0,nil,nil,nil,nil
     -- Reserve one 10 Hz air tick at the end of the 8-18 s window.
     s.chuteDelay = 8 + math.random()*9.9
     s.angle = s.plan.turn + (math.random()-0.5)*0.26
@@ -656,27 +659,42 @@ function Round.Air(bot, tf, now, dt, steering, flags, water)
         elseif speed < -10 and s.pressed and s.state == "FreeFall" and not s.retried and now - s.pressed >= 0.85 then
             s.retried, s.pressUntil = true, now + 0.15
         end
-        local near = false
-        if speed > -4 and now >= nextAirRay then
-            nextAirRay = now + 0.02 * (1+load)
+        -- The planned landing elevation can be a valley hundreds of metres
+        -- away from the actual roof/hillside. Share real probes fairly and
+        -- never turn an unscheduled probe into a negative observation.
+        local near,localGround = nil,false
+        local soldier = bot.player and bot.player.soldier
+        local swimming = soldier and soldier.isSwimming==true
+        local steady = math.abs(speed)<0.5 and elapsed>2
+        if steady then s.settledAt=s.settledAt or now else s.settledAt=nil end
+        if math.abs(speed)<4 and takeSlot(groundBudget,s,now) then
             stats.airRays += 1
-            near = RaycastManager:RaycastHits(flags, feet + vector.create(0,0.25,0),
-                feet - vector.create(0,2,0), 0.98) == true
+            if steady and now-s.settledAt>=1.0 and RaycastManager.Raycast then
+                local hit = RaycastManager:Raycast(feet+vector.create(0,1,0),feet-vector.create(0,3,0),flags)
+                local y = hit and hit.position and hit.position.y
+                near = y~=nil and y>=feet.y-1.3 and y<=feet.y+0.45
+                localGround=near
+            else
+                near = RaycastManager:RaycastHits(flags, feet + vector.create(0,0.25,0),
+                    feet - vector.create(0,2,0), 0.98) == true
+            end
         end
-        local stable = math.abs(speed) < 0.5 and elapsed > 2
-            and (not s.floor or feet.y <= s.floor + 15)
-        if (near and speed > -4) or stable then
+        local stable = steady and ((s.floor and math.abs(feet.y-s.floor)<=1.5)
+            or (s.fast and (not s.floor or feet.y<=s.floor+1.5)))
+        if near or stable or swimming then
             s.contact = (s.contact or 0) + 1
             if s.contact >= 3 then
                 s.state, s.inAir, bot.fall, bot.move.forward = "Alive", false, nil, 0
+                s.landing,s.airResource,s.pressUntil,bot.move.parachute = nil,nil,nil,false
+                if localGround then stats.localGround+=1 end
                 local surface = NavMesh:GetWaterSurface(feet)
-                if surface and surface > feet.y + 0.6 then stats.waterLandings += 1 end
+                if swimming or (surface and surface > feet.y + 0.6) then stats.waterLandings += 1 end
                 stats.landed += 1
                 hasGround = true
                 if phase == "Deployment" then transition("Active") end
                 return false
             end
-        else
+        elseif near==false or math.abs(speed)>=4 then
             s.contact = 0
         end
     end
@@ -742,6 +760,7 @@ function Round.Search(bot, feet, now, water)
     if s.site and Resources.CaptureComplete(s.site,bot.player.teamId) then
         abandon(s, now, true)
     elseif s.site and (not Resources.Follow(s.site, now) or not Round.CanRoam(feet, s.site.at, now)
+        or (s.site.need and s.inv and Resources.Need(s)~=s.site.need)
         or (s.site.capture and (not s.site.enabled or s.site.locked or s.site.captureEnabled==false))
         or Resources.IsDeep(s.site,now,water)) then
         abandon(s, now, false)
@@ -798,23 +817,23 @@ function Round.Search(bot, feet, now, water)
     -- while waiting for a turn and prefetch the next leg before arrival.
     if s.search and approaching and now < (s.lookAheadAt or 0) then return s.search end
     if s.search and not approaching and not s.upgrade then
-        if now < (s.searchAt or 0) or (s.site and s.site.rank == 3)
+        if now < (s.searchAt or 0) or (s.site and Resources.Priority(s,s.site)>=(Resources.Need(s) and 4 or 3))
             or not takeSlot(upgradeBudget,s,now) then return s.search end
         s.searchAt = now + 4 + bot.player.id%7*0.2
         local site = Resources.Pick(s,feet,now,Round.CanRoam,water)
-        if not site or (s.site and site.rank <= s.site.rank) then return s.search end
+        if not site or (s.site and Resources.Priority(s,site)<=Resources.Priority(s,s.site)) then return s.search end
         s.upgrade = site
     end
     if not s.search and now < (s.searchAt or 0) then return nil end
     if not takeSlot(searchBudget,s,now) then return s.search end
     s.lookAheadAt = now+0.75
     s.searchAt = now + 0.3 + bot.player.id%7*0.04
-    if not s.site or s.site.rank < 3 then
+    if not s.site or Resources.Priority(s,s.site)<(Resources.Need(s) and 4 or 3) then
         local site = s.upgrade
         if not site or not Resources.Valid(site,now) or not Round.CanRoam(feet,site.at,now) then
             site = Resources.Pick(s, feet, now, Round.CanRoam,water)
         end
-        if site and (not s.site or site.rank > s.site.rank) then
+        if site and (not s.site or Resources.Priority(s,site)>Resources.Priority(s,s.site)) then
             s.site, s.search, s.retry, s.seeking = site, nil, 0, true
             s.resetNavigation = true
             stats.assignments += 1
@@ -979,13 +998,24 @@ function Round.Report(now, bots, elapsed)
     local edge, stopped, noGoal, exploring = 0, 0, 0, 0
     local armed, empty, moving, held, approaching = 0, 0, 0, 0, 0
     local sampled,components,readable,primary,secondary,placeholders,unknown,rounds = 0,0,0,0,0,0,0,0
+    local dakarKits,untouched,meleeHand,meleeLocked,emptyLists,utility,doorOpens = 0,0,0,0,0,0,0
     for id in pairs(transports) do if id ~= "route" then aircraft += 1 end end
     for _, bot in ipairs(bots) do
         local s = bot.dakar
         if s and counts[s.state] then counts[s.state] += 1 end
+        if s then doorOpens += s.doorOpens or 0 end
         if s and s.state == "Alive" then
+            local plan = bot.dakarLoadout
+            if plan and plan.native then
+                dakarKits+=1
+                if plan.overrides==0 then untouched+=1 end
+            end
+            if bot.meleeOnly then meleeLocked+=1 end
             local inv = s.inv
             if inv and inv.mask then
+                if inv.current==7 then meleeHand+=1 end
+                if inv.readable and inv.mask==0 then emptyLists+=1 end
+                if bit32.band(inv.mask,2^8+2^10)~=0 then utility+=1 end
                 sampled += 1
                 if inv.component then components += 1 end
                 if inv.readable then readable += 1 end
@@ -1014,9 +1044,9 @@ function Round.Report(now, bots, elapsed)
     log(string.format("Firestorm flight: planes=%d progress=%.2f waiting=%d aboard=%d boarded=%d refused=%d safe=%d blocked=%d sea=%d area=%d",
         math.max(aircraft, #planes), route and route.t or -1, counts.Waiting, counts.OnPlane, stats.boarded, stats.refused,
         stats.safe, stats.blocked, stats.sea, stats.invalidArea))
-    log(string.format("Firestorm jump: attempts=%d exits=%d native=%d drops=%d dropRetries=%d dropFailures=%d jumps=%d airborne=%d chute=%d landing=%d water=%d resourceTargets=%d rays=%d",
+    log(string.format("Firestorm jump: attempts=%d exits=%d native=%d drops=%d dropRetries=%d dropFailures=%d jumps=%d airborne=%d chute=%d landing=%d water=%d resourceTargets=%d rays=%d localGround=%d",
         stats.attempts, stats.exits, stats.nativeExits, stats.drops, stats.dropRetries, stats.dropFailures, stats.jumps, counts.FreeFall + counts.Parachuting,
-        stats.chutes, stats.landed, stats.waterLandings, stats.airResources, stats.airRays))
+        stats.chutes, stats.landed, stats.waterLandings, stats.airResources, stats.airRays,stats.localGround))
     if counts.OnPlane > 0 or counts.FreeFall + counts.Parachuting > 0 or not stats.reportedLanding then
         log(string.format("Firestorm schedule: elapsed=%.2f firstExit=%.2f lastExit=%.2f presses=%d minDelay=%.2f maxDelay=%.2f",
             now-roundAt, stats.firstExit or -1, stats.lastExit or -1, stats.presses or 0, stats.minDelay or -1, stats.maxDelay or -1))
@@ -1032,9 +1062,9 @@ function Round.Report(now, bots, elapsed)
     if hasGround then
         log(string.format("Firestorm travel: edge=%d exploring=%d noGoal=%d under3m=%d shore=%d",
             edge, exploring, noGoal, stopped, stats.shore))
-        local active, special, errors = Resources.Count(now)
-        log(string.format("Firestorm resources: sites=%d special=%d assignments=%d visits=%d detours=%d errors=%d scan=%.2fms",
-            active, special, stats.assignments, stats.visits, stats.detours, errors, peaks.resources or 0))
+        local active, special, errors, guns, ammo = Resources.Count(now)
+        log(string.format("Firestorm resources: sites=%d special=%d assignments=%d visits=%d detours=%d errors=%d scan=%.2fms guns=%d ammo=%d",
+            active, special, stats.assignments, stats.visits, stats.detours, errors, peaks.resources or 0,guns,ammo))
         local m = Resources.Metrics()
         log(string.format("Firestorm field: armed=%d moving=%d hold=%d approaching=%d details=%d unknown=%d attempts=%d gains=%d doors=%d heal=%d plate=%d recover=%d",
             armed,moving,held,approaching,m.details,m.unknown,m.attempts,m.confirmed,m.doors,m.heal,m.plate,m.recover))
@@ -1046,6 +1076,9 @@ function Round.Report(now, bots, elapsed)
             sampled,components,readable,primary,secondary,placeholders,unknown,rounds,m.handoffs,m.looseBlocked,
             m.loosePresses,m.levelSeen,m.levelChecks,m.looseSeen,m.looseChecks,m.slotChanges,m.autoGains,
             m.gunNoList,m.gunNoSlots,m.gunNoChange,m.lootErrors))
+        log(string.format("Firestorm kit: dakar=%d untouched=%d meleeHand=%d meleeLocked=%d emptyLists=%d utility=%d taps=%d gunPaired=%d gunUnverified=%d gunStillThere=%d gunMissing=%d gunUntracked=%d gunHandOnly=%d doorOpens=%d",
+            dakarKits,untouched,meleeHand,meleeLocked,emptyLists,utility,m.taps,m.gunPaired,m.gunUnverified,
+            m.gunStillThere,m.gunMissing,m.gunUntracked,m.gunHandOnly,doorOpens))
     end
     table.clear(peaks)
     worst = 0

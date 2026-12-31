@@ -1,4 +1,4 @@
--- Build a complete legal loadout before deployment, then replace defaults explicitly, including empty slots.
+-- Build a legal loadout before deployment. Preserve the stock Dakar inventory where allowed.
 local Config = require('../Shared/Config')
 local ServerRules = require('ServerRules')
 local Log = require('Log')
@@ -76,7 +76,27 @@ local function pickOption(options, class, slot, randomize)
     return options[math.random(#options)]
 end
 
-function Loadout.Build(kit, class, firestorm, snapshot)
+local function defaultIndex(part)
+    return part.DefaultSelectionIndex
+end
+
+-- The stock Dakar inventory is initialized by the selected kit. Replacing
+-- its native empty entries after creation can discard kit-owned state.
+-- An unknown or nonempty default still needs an explicit legal replacement.
+local function defaultName(part)
+    local ok,index = pcall(defaultIndex,part)
+    index = ok and type(index)=="number" and index or 0
+    local raw = part.SelectableUnlocks and part.SelectableUnlocks[index+1]
+    if not raw or not raw:Is('SoldierWeaponUnlockAsset') then return nil end
+    local name = nameOf(SoldierWeaponUnlockAsset(raw))
+    if name~='' then return name end
+end
+
+local function matchesEmptySlot(weapon,slot)
+    return (nameOf(weapon):match('[^/]+$') or ''):lower()==EMPTY_NAMES[slot]:lower()
+end
+
+function Loadout.Build(kit, class, firestorm, snapshot, kitPath)
     if not snapshot then
         return nil
     end
@@ -91,13 +111,16 @@ function Loadout.Build(kit, class, firestorm, snapshot)
     if not parts or #parts == 0 then
         return nil
     end
-    local nativeDakar = firestorm and nameOf(kit):lower():match("_dakar$") ~= nil
+    local nativeDakar = firestorm and (kitPath or nameOf(kit)):lower():match("_dakar$") ~= nil
+    local overrides = 0
     for index, part in ipairs(parts) do
         local slot = index - 1
         -- The Dakar kit owns the objective and squad utility entries.
         -- NoGadget1 is not an empty choice for either of these slots.
-        if nativeDakar and (slot == 8 or slot == 10) then continue end
+        if nativeDakar and not EMPTY_NAMES[slot] then continue end
         local options, empty = {}, nil
+        local original = nativeDakar and defaultName(part)
+        local preferred = nil
         local hasWeapon = false
         for _, raw in ipairs(part.SelectableUnlocks or {}) do
             if raw:Is('SoldierWeaponUnlockAsset') then
@@ -106,10 +129,13 @@ function Loadout.Build(kit, class, firestorm, snapshot)
                 if usable(weapon) and isEmptyChoice(weapon) then
                     -- Kit-provided empty choices are safe regardless of the category metadata
                     -- attached to their GUID. They do not grant a weapon to the bot.
-                    empty = empty or weapon
+                    if not nativeDakar or matchesEmptySlot(weapon,slot) then
+                        if not empty or nameOf(weapon)==original then empty = weapon end
+                    end
                 elseif usable(weapon) and ServerRules.WeaponAllowed(snapshot, weapon, slot) then
                     if not firestorm or slot == 7 then
                         table.insert(options, weapon)
+                        if original and nameOf(weapon)==original then preferred=weapon end
                     end
                 end
             end
@@ -117,7 +143,7 @@ function Loadout.Build(kit, class, firestorm, snapshot)
         if hasWeapon then
             local pick = nil
             if #options > 0 then
-                pick = pickOption(options, class, slot, randomized[slot] == true)
+                pick = nativeDakar and (preferred or options[1]) or pickOption(options, class, slot, randomized[slot] == true)
                 -- Count real choices before inserting the inert No... assets. Ammo readings
                 -- can disappear during a weapon switch and must never decide the role.
                 if slot == 0 or slot == 1 then
@@ -131,23 +157,29 @@ function Loadout.Build(kit, class, firestorm, snapshot)
                 Log.Limited('rules empty slot', 'No legal equipment or empty placeholder for slot ' .. slot .. '. Deployment waits.')
                 return nil
             end
-            local entry = UnlockWeaponAndSlot()
-            entry.slot, entry.weapon = slot, pick
-            customization.weapons:add(entry)
+            if not original or original~=nameOf(pick) then
+                local entry = UnlockWeaponAndSlot()
+                entry.slot, entry.weapon = slot, pick
+                customization.weapons:add(entry)
+                overrides += 1
+            end
             names[slot] = nameOf(pick)
             table.insert(summary, slot .. ':' .. (names[slot]:match('[^/]+$') or '?'))
         end
     end
     -- ApplyCustomization in V9 ignores removeAllExistingWeapons and activeSlot. The explicit No... entries matter.
     local meleeOnly = hasMelee and not hasFirearm and not firestorm
-    customization.activeSlot = (firestorm or meleeOnly) and WeaponSlot.WeaponSlot_7 or WeaponSlot.WeaponSlot_0
+    if not nativeDakar then
+        customization.activeSlot = (firestorm or meleeOnly) and WeaponSlot.WeaponSlot_7 or WeaponSlot.WeaponSlot_0
+    end
     return { customization = customization, names = names, summary = table.concat(summary, ' '),
-        hasMelee = hasMelee, meleeOnly = meleeOnly,
+        hasMelee = hasMelee, meleeOnly = meleeOnly, nativeDakar = nativeDakar, overrides = overrides,
         snapshot = snapshot, kit = kit, class = class, firestorm = firestorm }
 end
 
 function Loadout.Apply(bot, soldier, plan)
-    soldier:ApplyCustomization(plan.customization)
+    if not plan.nativeDakar or plan.overrides>0 then soldier:ApplyCustomization(plan.customization) end
+    bot.dakarLoadout = plan.firestorm and {native=plan.nativeDakar,overrides=plan.overrides} or nil
     bot.loadoutNames = plan.names
     bot.rulesMelee, bot.meleeOnly = plan.hasMelee, plan.meleeOnly
 end

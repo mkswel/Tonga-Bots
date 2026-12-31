@@ -6,6 +6,8 @@ local cells, ring, writeAt, metrics, identityMap
 local knownInteractions, nextBlueprintRead, pointWriteAt, lootScan, burstUntil, nextBurst
 local CELL, MAX_DETAILS = 32, 4096
 local MAX_POINTS = 768 -- keep the many static LootPoints from evicting live drops
+local MAX_SITES = 192
+local needs, generalLimit
 -- Firestorm loose loot uses an interaction entity with no display SID. The
 -- asset's InputAction is the normal interact action and its wide four metre
 -- usage volume distinguishes it from the two metre crate interactions.
@@ -40,6 +42,7 @@ end
 
 local positiveFlags = {"isEnabled","enabled","isAvailable","available","allowPickup","AllowPickup","canPickup","CanPickup"}
 local negativeFlags = {"isPickedUp","pickedUp","isConsumed","consumed","isDisabled","disabled","isEmpty","empty","hasContent"}
+local consumedFlags = {"isPickedUp","pickedUp","isConsumed","consumed"}
 local function entityEnabled(entity)
     for _,key in ipairs(positiveFlags) do
         local present = value(entity,key)
@@ -53,6 +56,23 @@ local function entityEnabled(entity)
         if key~="hasContent" and (present == true or present == 1) then return false end
     end
     return true
+end
+
+-- Verify the actual pickup independently of the index. A timeout, an
+-- eviction, a reservation or a different scan pass cannot certify removal.
+function Resources.GroundState(attempt)
+    local source = attempt.source
+    if not source or not attempt.identity then return nil end
+    local valid = value(source,"isValid")
+    if valid==false then return "gone" end
+    if valid~=true or tostring(value(source,"uniqueId"))~=attempt.identity then return nil end
+    -- A disabled prompt may only be locked for the duration of a use.
+    -- Only an explicit consumption flag or a dead reference proves removal.
+    for _,key in ipairs(consumedFlags) do
+        local flag = value(source,key)
+        if flag==true or flag==1 then return "gone" end
+    end
+    return entityEnabled(source) and "present" or nil
 end
 
 local function markUnavailable(entity,now)
@@ -613,9 +633,12 @@ function Resources.Reset()
         selected=0,aimChecks=0,aimPasses=0,inputReady=0,interactionEntities=0,
         handoffs=0,looseBlocked=0,loosePresses=0,levelChecks=0,levelSeen=0,slotChanges=0,autoGains=0,
         looseChecks=0,looseSeen=0,gunNoList=0,gunNoSlots=0,gunNoChange=0,lootErrors=0,
+        gunPaired=0,gunUnverified=0,gunStillThere=0,gunMissing=0,gunUntracked=0,gunHandOnly=0,taps=0,
         visualAssets=0,weaponAssets=0,ammoClasses=0,ammoTypes=0,interactionDistances=0,
         interactionAngles=0,interactionDurations=0}
     sites, cursor, nextRead, count, errors = {}, 0, 0, 0, 0
+    needs={gun={limit=32,keys={},cursor=0},ammo={limit=16,keys={},cursor=0}}
+    generalLimit=MAX_SITES-needs.gun.limit-needs.ammo.limit
     scans = {
         {kind="ServerCapturePointEntity", read=capture, at=0},
         {kind="ServerInteractionEntity", read=interaction, at=0},
@@ -668,6 +691,25 @@ local function readBlueprints(now)
     if #entries>0 then knownInteractions=entries end
 end
 
+-- Keep precise gun and ammo destinations even if 192 special sites have
+-- already been seen. Each type uses a bounded ring of coarse map cells.
+local function reserveSite(pool,key,now)
+    if #pool.keys<pool.limit then
+        table.insert(pool.keys,key)
+        return true
+    end
+    for _=1,pool.limit do
+        pool.cursor=pool.cursor%pool.limit+1
+        local old=sites[pool.keys[pool.cursor]]
+        if not old or not Resources.Valid(old,now) or (old.claimUntil or 0)<=now then
+            sites[pool.keys[pool.cursor]]=nil
+            pool.keys[pool.cursor]=key
+            return true
+        end
+    end
+    return false
+end
+
 local function record(tf, rank, now, scan, entity, hint)
     local anchor
     local at = tf and tf.trans
@@ -715,9 +757,14 @@ local function record(tf, rank, now, scan, entity, hint)
         anchor = detail(at,"container",scan,now,hold,metadata,entity)
         if not Resources.Available(anchor,now) then return end
     end
-    -- Coalesce dense collections of pickups. A special site can displace
-    -- ordinary loot even if all slots are occupied.
+    -- A gun, ammunition and a crate can share the same 60 m cell.
     local key = math.floor(at.x/60)*2048 + math.floor(at.z/60)
+    local need
+    if anchor and anchor.loose then
+        if anchor.kind=="weapon" or anchor.kind=="sidearm" then need="gun"
+        elseif anchor.kind=="ammo" then need="ammo" end
+        if need then key=need.."/"..key end
+    end
     if scan.read==interaction and hint=="unknown" then
         metrics.interactionEntities += 1
     end
@@ -725,18 +772,23 @@ local function record(tf, rank, now, scan, entity, hint)
         key = "capture/"..tostring(value(entity,"uniqueId") or key)
     end
     local before = sites[key]
+    if need and before and before.anchor~=anchor and (before.claimUntil or 0)>now
+        and Resources.Valid(before,now) then return end
     if before and Resources.Valid(before,now) and before.rank > rank then return end
-    if not before and count >= 192 then
+    if need and not before then
+        if not reserveSite(needs[need],key,now) then return end
+    elseif not before and count >= generalLimit then
         local victim, oldest
         for k, site in pairs(sites) do
-            if (not Resources.Valid(site,now) or site.rank < rank) and (not oldest or site.expires < oldest) then
+            if not site.need and (not Resources.Valid(site,now) or site.rank < rank)
+                and (not oldest or site.expires < oldest) then
                 victim, oldest = k, site.expires
             end
         end
         if not victim then return end
         sites[victim], count = nil, count-1
     end
-    if not before then count += 1 end
+    if not before and not need then count += 1 end
     if before and before.rank == rank and before.expires > now then
         if (before.at.x-at.x)^2+(before.at.y-at.y)^2+(before.at.z-at.z)^2>1 then
             before.waterAt,before.deep = nil,nil
@@ -760,7 +812,7 @@ local function record(tf, rank, now, scan, entity, hint)
         end
         return
     end
-    local site = {key=key, at=at, anchor=anchor, rank=rank, expires=now + (rank == 3 and 18 or 45)}
+    local site = {key=key, at=at, anchor=anchor, rank=rank,need=need, expires=now + (rank == 3 and 18 or 45)}
     if scan.read==capture then
         local point = CapturePointEntity(entity)
         site.capture = true
@@ -838,14 +890,15 @@ function Resources.Update(now, pressure)
 end
 
 function Resources.Count(now)
-    local active, specialCount = 0, 0
+    local active, specialCount, guns, ammo = 0, 0, 0, 0
     for _, site in pairs(sites) do
         if Resources.Valid(site,now) and (not site.capture or (site.enabled and not site.locked)) then
             active += 1
             if site.rank == 3 then specialCount += 1 end
+            if site.need=="gun" then guns+=1 elseif site.need=="ammo" then ammo+=1 end
         end
     end
-    return active, specialCount, errors
+    return active, specialCount, errors, guns, ammo
 end
 
 function Resources.Valid(site, now)
@@ -877,6 +930,16 @@ local function distance2(a,b)
     return (a.x-b.x)^2 + (a.z-b.z)^2
 end
 
+function Resources.Need(s)
+    if not s.inv or s.armed then return nil end
+    return s.inv.firearms>0 and "ammo" or "gun"
+end
+
+function Resources.Priority(s,site)
+    if site.need and Resources.Need(s)==site.need then return 4 end
+    return site.rank
+end
+
 function Resources.Pick(s, feet, now, allowed, water)
     local best, score
     local plan = s.plan
@@ -885,18 +948,21 @@ function Resources.Pick(s, feet, now, allowed, water)
     for _, site in pairs(sites) do
         local d = distance2(feet,site.at)
         if not Resources.Valid(site,now) or (recent[site.key] or 0) > now or (d < 14^2 and not site.capture)
+            or (site.need and s.inv and (site.need~=Resources.Need(s)
+                or (site.anchor.reserved and site.anchor.reserved>now and site.anchor.owner~=s)))
             or (site.capture and (site.controlled or not site.enabled or site.locked or site.captureEnabled == false))
             or d > (site.rank == 3 and 650^2 or 350^2) or not allowed(feet,site.at,now)
             or isDeep(site,now,water) then continue end
         -- Prefer special sites, then share a squad destination. Spread other
         -- squads across resources when there is more than one nearby.
-        local cost = d - site.rank*1000000
+        local cost = d - Resources.Priority(s,site)*1000000
         if site.claimUntil and site.claimUntil > now then
-            cost += site.owner == plan and -450000 or 160000
+            if site.need then cost += 160000
+            else cost += site.owner == plan and -450000 or 160000 end
         end
         if not score or cost < score then best, score = site, cost end
     end
-    if best and (not s.site or best.rank > s.site.rank) then
+    if best and (not s.site or Resources.Priority(s,best)>Resources.Priority(s,s.site)) then
         best.owner, best.claimUntil = plan, now+15
     end
     return best

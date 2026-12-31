@@ -1,5 +1,5 @@
 -- Gives a bot a kit, a random look and a random loadout, and spawns it (SelectUnlockAssets, CreateSoldier +
--- SpawnSoldierAt). Weapons go through soldier:ApplyCustomization right after the spawn, or the gun has no model.
+-- SpawnSoldierAt). Customize only the slots that require a change on a stock Dakar kit.
 
 local Behavior = require('Behavior')
 local Config = require('../Shared/Config')
@@ -408,6 +408,23 @@ function BotSpawner.SelectKit(bot)
     local player = bot.player
     local kits = loadedKits()
     local side = teamSides[player.teamId]
+    local firestorm = isFirestormMode()
+    -- Filter before class preference. Otherwise a conventional kit for the
+    -- preferred class can win over a loaded Dakar kit for another class.
+    if firestorm then
+        local dakar = {}
+        for _,entry in ipairs(kits) do
+            if entry.name:find("_Dakar",1,true) and ServerRules.KitAllowed(rules,entry.class)
+                and (not side or entry.side == side) then
+                table.insert(dakar,entry)
+            end
+        end
+        if #dakar==0 then
+            Log.Limited("Dakar kit","Firestorm deployment waiting for an enabled Dakar class kit")
+            return false
+        end
+        kits=dakar
+    end
     local wanted = classesByNeed(player)[1].class
     bot.lookSeed = bot.lookSeed or math.random(0, 268435455) -- (one per bot)
     local function try(class)
@@ -418,20 +435,9 @@ function BotSpawner.SelectKit(bot)
                 table.insert(variants, entry)
             end
         end
-        if isFirestormMode() then
-            local dakar = {}
-            for _, entry in ipairs(variants) do
-                if entry.name:find("_Dakar", 1, true) then
-                    table.insert(dakar, entry)
-                end
-            end
-            if #dakar > 0 then
-                variants = dakar
-            end
-        end
         while #variants > 0 do
             local entry = table.remove(variants, math.random(#variants))
-            local plan = Loadout.Build(entry.kit, entry.class, isFirestormMode(), rules)
+            local plan = Loadout.Build(entry.kit, entry.class, firestorm, rules, entry.name)
             if plan and player:SelectUnlockAssets(entry.kit, randomLook(entry.kit, bot.lookSeed), {}) then
                 teamSides[player.teamId] = entry.side
                 bot.kit = entry.kit

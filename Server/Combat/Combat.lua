@@ -878,7 +878,7 @@ function Combat.AfterMovement(bot, soldier, deltaTime)
     if bot.combat and bot.move then
         bot.combat.movedLastTick = math.abs(bot.move.forward) > 0.1 or math.abs(bot.move.strafe) > 0.1
     end
-    if bot.meleeOnly or (bot.dakar and (bot.dakar.use or not bot.dakar.armed)) then
+    if bot.meleeOnly or (bot.dakar and (bot.dakar.use or bot.dakar.precise or bot.dakar.pending or not bot.dakar.armed)) then
         return
     end
     -- Busy: a grenade or gadget out, a revive, or interact held (a weapon switch cancels an MCOM arm / defuse hold).

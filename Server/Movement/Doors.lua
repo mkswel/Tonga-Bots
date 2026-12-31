@@ -117,6 +117,7 @@ function Doors.OpenAhead(bot, feet, dx, dz)
                                             local before = barrier.state
                                             local after = barrier:FollowEdge(edge.id, bot.player)
                                             if after and after ~= before then
+                                                if bot.dakar then bot.dakar.doorOpens=(bot.dakar.doorOpens or 0)+1 end
                                                 Stats.Add("doorsOpened")
                                                 Log.Limited("door open", string.format("%s opened a door at [%.1f, %.1f, %.1f], %.1f m (state %d -> %d, %s its forward%s)",
                                                     bot.name, door.x, door.y, door.z, math.sqrt(d2), before, after,

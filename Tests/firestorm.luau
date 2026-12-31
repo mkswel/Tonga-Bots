@@ -105,6 +105,14 @@ do
     assert(testDoors.NearestInfo(target,12).x==14,"legacy door lookup should remain nearest-to-target")
     local crossing = testDoors.NearestInfo(target,12,from)
     assert(crossing and crossing.x==9,"loot approach selected door x="..tostring(crossing and crossing.x))
+    local barrier=entries[2]
+    barrier.edges={{id=1,destination=1},{id=2,destination=2}}
+    barrier.isValid,barrier.state=true,0
+    barrier.FollowEdge=function(self,id) self.state=id return id end
+    local actor={name="test",dakar={},player={}}
+    assert(testDoors.OpenAhead(actor,vector.create(7,0,0),1,0))
+    assert(actor.dakar.doorOpens==1,"count the confirmed barrier transition")
+    assert(not testDoors.OpenAhead(actor,vector.create(7,0,0),1,0) and actor.dakar.doorOpens==1)
     entries = {
         {uniqueId=3,transform={trans=vector.create(19,0,5),forward=vector.create(1,0,0)}},
         {uniqueId=4,transform={trans=vector.create(10,0,0),forward=vector.create(1,0,0)}},
@@ -452,6 +460,47 @@ do
 end
 
 do
+    -- Four bots are standing on a ridge far above their selected valley.
+    -- Each frame grants one ray. Other bots must keep their previous hits.
+    local ridge={unit(80,1),unit(81,2),unit(82,3),unit(83,4)}
+    local originalRay,originalHits=world.Raycast,world.RaycastHits
+    start(ridge)
+    local probes=0
+    world.RaycastHits=function() probes+=1 return false end
+    world.Raycast=function(_,p)
+        probes+=1
+        return {position=vector.create(p.x,120,p.z)}
+    end
+    for _,actor in ipairs(ridge) do
+        local state=actor.dakar
+        state.state,state.inAir,state.left,state.checkAt="Parachuting",true,0,0
+        state.aimed,state.knownCircle,state.floor,state.landing=true,true,10,vector.create(90,10,0)
+    end
+    for tick=1,22 do
+        local before=probes
+        for _,actor in ipairs(ridge) do
+            round.Air(actor,{trans=vector.create(90,120,0)},70+tick*0.25,0.1,testSteering,0)
+        end
+        assert(probes-before<=1,"landing checks exceeded the global ray budget")
+    end
+    for _,actor in ipairs(ridge) do assert(actor.dakar.state=="Alive" and not actor.dakar.inAir) end
+    local high=ridge[1]
+    high.dakar.state,high.dakar.inAir,high.dakar.contact="FreeFall",true,0
+    high.dakar.aimed,high.dakar.landing=true,vector.create(100,10,0)
+    for tick=1,12 do
+        round.Air(high,{trans=vector.create(90,400,0)},200+tick*0.25,0.1,testSteering,0)
+    end
+    assert(high.dakar.state=="FreeFall","elapsed time cannot land a suspended bot")
+    high.player.soldier.isSwimming=true
+    for tick=1,4 do
+        round.Air(high,{trans=vector.create(90,1,0)},210+tick*0.25,0.1,testSteering,0)
+    end
+    assert(high.dakar.state=="Alive" and not high.dakar.inAir,"release swimmers to shoreline navigation")
+    world.Raycast,world.RaycastHits=originalRay,originalHits
+    print("PASS shared landing probes on a ridge, suspended soldier and native swimming")
+end
+
+do
     local function tf(x,z) return {trans=vector.create(x,10,z)} end
     local function identity(p) return p end
     local loot = {{transform=tf(34,0)}}
@@ -527,6 +576,27 @@ do
     end
     assert(visits<=12*63 and index.Count(10)<=192)
     print("PASS scan and memory limits at full pressure",visits,index.Count(10))
+    index.Reset()
+    local oldPoints=sets.ServerCapturePointEntity
+    sets.ServerCapturePointEntity={}
+    for i=1,220 do
+        sets.ServerCapturePointEntity[i]={uniqueId=i,transform=tf(i+25,0),isEnabled=true,
+            isCaptureEnabled=true,isControlled=false,isLocked=false,playersInside={}}
+    end
+    table.clear(loot)
+    loot[1]={transform=tf(70,0),data={Is=no,LootType=0}}
+    loot[2]={transform=tf(72,0),data={Is=no,LootType=4}}
+    for tick=0,85 do index.Update(tick*0.1,0) end
+    local n,high,errors,guns,ammo=index.Count(8.5)
+    assert(n<=192 and high>100 and guns==1 and ammo==1 and errors==0)
+    local seeker={plan={},inv={firearms=0}}
+    assert(index.Pick(seeker,pos,8.6,yes,testWater).need=="gun")
+    seeker.inv.firearms=1
+    assert(index.Pick(seeker,pos,8.7,yes,testWater).need=="ammo")
+    seeker.armed=true
+    assert(index.Pick(seeker,pos,8.8,yes,testWater).rank==3)
+    sets.ServerCapturePointEntity=oldPoints
+    print("PASS stockpile of special sites preserves gun and ammo navigation, then restores special priority")
     -- Dozens of precise loot positions share the same strategic square.
     -- Unique reservations must survive contention without a per-bot scan.
     index.Reset()
@@ -968,6 +1038,7 @@ do
     parts[2].data.WeaponFiring={PrimaryFire={Shot={ProjectileData=typed("BulletEntityData",{})}}}
     step(5.8)
     assert(m.gunGains==1 and m.slotChanges==1 and s.inv.firearms==1 and not s.armed)
+    assert(m.gunPaired==1 and m.gunUnverified==0,"native disappearance must accompany a confirmed weapon")
     testPerception.IsSightBlocked=no
     loose[1]={uniqueId=902,isValid=true,transform={trans=at},data=typed("LootItemEntityData",
         {LootType=4,HasAutomaticAmmoPickup=true,InteractionRadius=2.5})}
@@ -986,7 +1057,6 @@ do
     assert(m.presses==2 and m.levelSeen==2 and m.lootErrors==0)
     field.Cancel(actor,last+1)
     assert(not s.drop and not s.auto and not s.pending)
-    env.SoldierWeaponData,env.EntryInputActionEnum,testPerception.IsSightBlocked=nil,nil,nil
     print("PASS live crate release, independent alignment, occlusion, empty sidearm and late automatic ammo")
     index.Reset()
     box.isEnabled=false
@@ -995,6 +1065,63 @@ do
         return {uniqueId=id,isValid=true,transform={trans=vector.create(x,0,0)},
             data=typed("LootItemEntityData",{LootType=0,Weapons={{UnlockWeaponAndSlot={Weapon=unlock}}}})}
     end
+    do
+        local wc=soldier.weaponsComponent
+        soldier.ApplyCustomization=function() error("no fallback weapons during a pickup") end
+        local function request()
+            table.clear(parts)
+            wc.currentWeaponSlot,wc.currentWeapon=7,part("Melee",1)
+            actor.dakar=nil
+            start({actor})
+            s=actor.dakar
+            s.state,down="Alive",false
+            m=index.Metrics()
+            loose[1]=rifle(905,103.5)
+            actor.sentLevels={[5]=1}
+            for i=1,20 do step(i/10) end
+            assert(m.presses==0 and not down and not s.armed,"release an old interaction before tapping")
+            actor.sentLevels[5]=0
+            step(2.1)
+            assert(down and m.presses==1 and m.taps==1 and m.gunNoSlots==1)
+            step(2.2)
+            step(2.4)
+            assert(not down and m.presses==1 and m.confirmed==0 and not next(parts))
+            return s.pending.item
+        end
+        for _,state in ipairs({"gunStillThere","gunMissing","gunUntracked"}) do
+            local item=request()
+            if state=="gunMissing" then loose[1].isValid=false end
+            if state=="gunUntracked" then loose[1].isEnabled=false end
+            field.Prepare(actor,soldier,3.6)
+            assert(m[state]==1 and m.gunNoChange==1 and not s.pending and not item.consumed)
+            assert(m.gunPaired==0 and m.gunGains==0 and not s.armed and not next(parts))
+        end
+        print("PASS instant native press, release, timeout and unavailable or missing pickup without grants")
+        for _,removed in ipairs({false,true}) do
+            local item=request()
+            -- Only the simulated host can change the held weapon or consume the drop.
+            wc.currentWeaponSlot,wc.currentWeapon=0,part("HeldGun",15)
+            field.Prepare(actor,soldier,2.5)
+            assert(s.armed and s.inv.wanted==0 and m.gunHandOnly==1 and m.gunGains==1 and s.inv.mask==0)
+            assert(m.gunPaired==0 and not item.consumed)
+            if removed then loose[1].isConsumed=true end
+            field.Prepare(actor,soldier,4.6)
+            if removed then
+                assert(m.gunPaired==1 and m.gunUnverified==0 and item.consumed)
+            else
+                assert(m.gunPaired==0 and m.gunUnverified==1 and index.Available(item,4.6))
+            end
+        end
+        local ammo={owner=s,source={isValid=true,uniqueId=920},identity="920"}
+        s.auto={item=ammo,source=ammo.source,identity=ammo.identity,firearms=1,rounds=15,untilAt=6}
+        s.item=ammo
+        wc.currentWeapon.secondaryAmmo=5
+        field.Prepare(actor,soldier,5.5)
+        assert(m.autoGains==1 and not ammo.consumed and not ammo.owner and ammo.blocked<=7.5)
+        print("PASS explicit held slot, delayed removal, unverified gain and partially consumed ammunition")
+        index.Reset()
+    end
+    env.SoldierWeaponData,env.EntryInputActionEnum,testPerception.IsSightBlocked=nil,nil,nil
     loose[1],loose[2]=rifle(910,30),rifle(911,31)
     for i=0,15 do index.Update(i/10,0) end
     local feet=vector.create(29,0,0)
@@ -1004,7 +1131,7 @@ do
     index.Disable(first,1.6,1.75)
     local other=assert(index.Nearby({},feet,1.7,any,yes))
     assert(other.identity=="911" and other.owner,"another gun in the same pile must remain available")
-    local site=assert(index.Pick(s,vector.create(3,0,0),1.7,yes,testWater))
+    local site=assert(index.Pick({plan=s.plan},vector.create(3,0,0),1.7,yes,testWater))
     loose[2].transform.trans=vector.create(31.6,0,0)
     assert(index.Follow(site,2) and site.at==loose[2].transform.trans)
     loose[2].transform.trans=vector.create(32.5,0,0)
