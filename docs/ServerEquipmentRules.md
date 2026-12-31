@@ -91,10 +91,22 @@ the sampled landing and the ground under the transport. A mesh snap must stay wi
 If none is usable, that ground attempt is skipped. A body still at its spawn point waits for contact
 without gliding. Both the first parachute request and a retry must fall within 8–18 seconds of exit.
 
+The glide controller checks terrain at the resource position and projects horizontal drift during descent.
+It can turn back to a recent dry sample or the ground sampled at exit. A separate shared queue grants
+one turn every 35 ms or longer under load, with at most two ground rays per turn. Stationary soldiers
+use the landing confirmation queue. The schedule report includes terrain reads, wet readings and course
+corrections. Multiple corrections can belong to one soldier.
+
 [FirestormField.lua](../Server/FirestormField.lua) checks for newly observed drops within eight metres of a
 crate and two metres vertically. A handoff releases the old interaction before aiming at the new target.
-It does not count as a container gain. Confirmation of an opening requires both a disabled crate interaction
-and a new drop. A bot keeps facing a selected door for up to 1.25 seconds while the native interaction runs.
+Confirmation of an opening requires both a disabled crate interaction and a new drop. The observation
+survives the handoff. Dedicated interactions take priority over static loot points. Stock crate profiles
+can also be recognized by the standard action, two-metre radius, 75-degree usage angle, 30- or 60-degree
+interactor angle and disable-on-use flag. A live prompt without a fresh drop can receive one retry
+from another safe position. Both the walk and the line of sight are checked. The shared local navigation
+queue limits alternative approaches to three probes per attempt. The `Firestorm crates` report separates
+prompt presses, fallback anchors, retries, interrupted holds, missed drops, handoffs and confirmed openings.
+A bot keeps facing a selected door for up to 1.25 seconds while the native interaction runs.
 Loose items require the body heading to be within three degrees and the commanded view within one degree.
 The direction to the target must also stay within one degree of the start of the settling interval. A final
 live check before the press cancels a missing target and restarts aim if the pickup has moved over 1 cm.
@@ -131,6 +143,24 @@ If a zero-round entry still exists, a different held weapon must also have firea
 The occupancy mask still describes the original array. Proximity ammo gains require an increase in ammunition.
 A stack that may have ammunition left becomes available again after a short cooldown. All loot comes through
 native interaction or automatic pickup. The controller never installs a weapon from a ground asset.
+
+A readable array with one gun and one empty or placeholder slot permits a second gun request.
+The bot sends the normal slot selection before interacting. Only a two-gun array confirms the gain.
+A replacement in a single occupied slot starts a cooldown. A gun that previously held ammunition
+retains its classification until the asset changes or the slot clears. Ammo scoring prefers a matching
+shared pool and falls back to the weapon class. Missing metadata leaves the stack eligible.
+Nearby supplies within nine metres remain eligible while a distant gun or ammo site is selected.
+
+`Firestorm supply` separates second-gun requests, observed second guns, slot changes without growth,
+retry outcomes and ammo matches. A server-submitted gun gain puts the exact indexed pickup on a 60-second
+navigation cooldown. The original entity is checked independently. For unverified gains the payload
+sample distinguishes a live entry, an empty weapon model and an unknown state. None proves removal.
+
+`Firestorm gear` lists health, armor plates, vests, backpacks, gadgets and throwables separately.
+Each entry reports attempts, native submissions, confirmed inventory gains, ground removals without
+confirmed gains at timeout and unreadable upgrade levels at timeout, in that order. These counters
+can overlap. A vest or backpack upgrade requires an increase in a readable soldier level. Other
+equipment requires an increase in the corresponding slot quantities.
 
 The eight-second `Firestorm inventory` summary counts living bots with sampled components and lists.
 `primary` and `secondary` include occupied placeholders. `placeholders` and `unknownSlots` count slot entries.

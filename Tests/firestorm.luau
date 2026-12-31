@@ -560,6 +560,13 @@ do
     round.Air(lead,{trans=vector.create(0,500,0)},5.4,0.1,{Face=noop},0,testWater)
     assert(lead.dakar.airResource and lead.dakar.landing.x==200,
         "an eligible known Firestorm resource should become the dry glide destination")
+    local oldSurface=nav.GetWaterSurface
+    nav.GetWaterSurface=function(_,at) return at.x==200 and 17 or nil end
+    lead.dakar.aimed,lead.dakar.landing=nil,nil
+    round.Air(lead,{trans=vector.create(0,495,0)},5.5,0.1,testSteering,0,testWater)
+    assert(not lead.dakar.airResource and (not lead.dakar.landing or lead.dakar.landing.x~=200))
+    nav.GetWaterSurface=oldSurface
+    print("PASS resource marker over submerged terrain is rejected on actual ground height")
     lead.dakar.state = "Alive"
     assert(not round.Goal(lead,pos,5,water))
     local goal = assert(round.Search(lead,pos,5,water))
@@ -772,6 +779,46 @@ do
     round.Air(pilot,{trans=vector.create(620,460,0)},2,0.1,{Face=noop},0)
     assert(s.knownCircle and s.landing.x<620 and math.abs(s.landing.z)>1)
     print("PASS randomized inland descent switches to inward sector on delayed circle publication")
+end
+
+do
+    local pilot=unit(97,1)
+    local oldSurface=nav.GetWaterSurface
+    nav.GetWaterSurface=function(_,p) return p.x>=120 and p.x<230 and 20 or nil end
+    start({pilot})
+    local s=pilot.dakar
+    s.state,s.left,s.checkAt,s.y,s.at="Parachuting",0,0,55,0
+    s.aimed,s.knownCircle,s.floor,s.landing=true,true,10,vector.create(250,10,0)
+    s.glideFeet,s.glideTime=vector.create(91,55,0),0
+    local fwd=vector.create(1,0,0)
+    round.Air(pilot,{trans=vector.create(111,50,0),forward=fwd},1,0.1,testSteering,0,testWater)
+    assert(s.landing.x==111 and s.landing.y==10 and pilot.move.forward==0,"brake before projected water")
+    round.Air(pilot,{trans=vector.create(125,45,0),forward=fwd},2,0.1,testSteering,0,testWater)
+    assert(s.landing.x==111 and pilot.move.forward==0,"turn before applying throttle back to shore")
+    round.Air(pilot,{trans=vector.create(125,44,0),forward=-fwd},2.1,0.1,testSteering,0,testWater)
+    assert(pilot.move.forward>0 and not pilot.move.parachute)
+    print("PASS low canopy corrects a projected channel crossing and steers back after overshoot")
+    nav.GetWaterSurface=oldSurface
+    local team={}
+    for i=1,59 do team[i]=unit(i,i) end
+    start(team)
+    for _,actor in ipairs(team) do
+        local a=actor.dakar
+        a.state,a.left,a.checkAt,a.y,a.at="Parachuting",0,0,95,0
+        a.aimed,a.knownCircle,a.floor,a.landing=true,true,10,vector.create(140,10,0)
+    end
+    local before=terrainRays
+    for tick=1,240 do
+        local t=1+tick/30
+        local was=terrainRays
+        for _,actor in ipairs(team) do
+            round.Air(actor,{trans=vector.create(100,95-5*t,0)},t,0.033,testSteering,0,testWater)
+        end
+        assert(terrainRays-was<=2,"glide checks must be shared across all falling bots")
+    end
+    for _,actor in ipairs(team) do assert(actor.dakar.glideFeet,"FIFO glide queue starved a seat") end
+    assert(terrainRays-before<=240 and terrainRays-before>=59)
+    print("PASS bounded 59-bot descent checks without starvation",terrainRays-before)
 end
 
 -- Deployment starts late in an existing server session. Neither the
@@ -1303,6 +1350,149 @@ do
         assert(s.armed and s.inv.rounds==12 and s.inv.wanted==0 and m.gunGains==1)
         print("PASS numeric and named blank slots, default calibre and empty gun without projectile metadata")
         print("PASS explicit held slot, delayed removal, unverified gain and partially consumed ammunition")
+        index.Reset()
+    end
+    do
+        local wc=soldier.weaponsComponent
+        local function setup()
+            table.clear(loose)
+            table.clear(parts)
+            actor.dakar,actor.sentLevels,down=nil,nil,false
+            start({actor})
+            s,m=actor.dakar,index.Metrics()
+            s.state="Alive"
+            wc.currentWeaponSlot,wc.currentWeapon=7,part("Melee",1)
+            tf.trans,tf.forward=vector.create(102,0,0),forward
+            testPerception.IsSightBlocked=no
+            box.isEnabled=false
+        end
+        local function scanToDispatch()
+            for i=1,45 do
+                step(i/10)
+                if m.submitted>0 then return i/10 end
+            end
+            error("expected a dispatch after press and release")
+        end
+        pm.ReadFirestormLoot=function() return 1 end
+        pm.TryFirestormPickup=function(_,body,source)
+            assert(body==soldier and source==s.pending.source and source.isValid and not actor.action.interact)
+            return 1
+        end
+        for _,replace in ipairs({false,true}) do
+            setup()
+            parts[1]=part("First",22)
+            wc.currentWeaponSlot,wc.currentWeapon=0,parts[1]
+            loose[1]=rifle(940,103.2)
+            local t=scanToDispatch()
+            assert(m.secondSelect==1 and m.secondTries==1 and m.secondSubmitted==1 and m.secondGains==0)
+            parts[replace and 1 or 2]=part("Other",12)
+            wc.currentWeapon=parts[1]
+            step(t+0.2)
+            if replace then
+                step(t+1.8)
+                assert(m.secondSwaps==1 and m.secondGains==0 and m.gunGains==0 and not s.item)
+            else
+                assert(s.inv.firearms==2 and not s.inv.freeGun and m.secondGains==1 and m.gunGains==1)
+                step(t+2.5)
+                assert(m.gunLiveAfterGain==1 and m.gunPaired==0 and m.gunUnverified==1)
+                loose[2]=rifle(941,103.1)
+                for j=1,80 do step(t+2.5+j/10) end
+                assert(m.gunTries==1 and not s.item,"never chase a third gun")
+            end
+        end
+        print("PASS second gun selection, primary replacement rejection, live ground payload and full slots")
+        setup()
+        parts[1]={data=typed("SoldierWeaponData",{WeaponClass=17,SharedAmmoType=4}),primaryAmmo=0}
+        for i=1,3 do
+            loose[i]={uniqueId=950+i,isValid=true,transform={trans=vector.create(102+i*0.5,0,0)},
+                data=typed("LootItemEntityData",{LootType=4,WeaponClassForAmmo=17,AmmoType=i==3 and 4 or 3})}
+        end
+        local t=scanToDispatch()
+        assert(s.pending.source==loose[3] and m.ammoMatched==1)
+        parts[1].secondaryAmmo=20
+        step(t+0.3)
+        assert(s.armed and m.ammoGains==1 and not s.item)
+        assert(index.AmmoFit({classes={[0]=17}},{kind="ammo",weaponClassForAmmo=17})==1)
+        assert(index.AmmoFit({},{kind="ammo"})==0)
+        print("PASS a compatible shared ammunition pool outranks a nearer stack of the same weapon class")
+        setup()
+        loose[1]=rifle(958,165)
+        loose[2]={uniqueId=959,isValid=true,transform={trans=vector.create(103,0,0)},
+            data=typed("LootItemEntityData",{LootType=3})}
+        for i=0,12 do index.Update(i/10,0) end
+        field.Prepare(actor,soldier,1.3)
+        s.site=assert(index.Pick(s,tf.trans,1.3,yes,testWater))
+        assert(s.site.need=="gun")
+        step(1.8)
+        assert(s.item and s.item.kind=="armor","a distant gun route must allow a nearby armor plate")
+        print("PASS distant strategic gun site allows an immediate local supply stop")
+        for _,test in ipairs({{"armor","LootPickupType_ArmorPlate",4,"ArmorPlate"},
+            {"health","LootPickupType_HealingItem",9,"HealingItem"},
+            {"gadget",1,3,"Launcher"},{"throwable",7,7,"Grenade"},
+            {"vest",9,nil,"armorVestLevel"},{"backpack",8,nil,"backpackLevel"}}) do
+            setup()
+            local kind,code,slot,name=table.unpack(test,1,4)
+            if not slot then soldier[name]=1 end
+            loose[1]={uniqueId=961,isValid=true,transform={trans=vector.create(103,0,0)},
+                data=typed("LootItemEntityData",{LootType=code})}
+            local at=scanToDispatch()
+            local gear=m.gear[kind]
+            assert(gear.tries==1 and gear.submitted==1 and gear.gains==0 and m.gunGains==0)
+            loose[1].isValid=false
+            if slot then parts[slot]=part(name,1) else soldier[name]=2 end
+            step(at+0.3)
+            assert(gear.gains==1 and m.confirmed==1 and not s.armed and not s.item,kind)
+            if not slot then soldier[name]=nil end
+        end
+        setup()
+        loose[1]={uniqueId=962,isValid=true,transform={trans=vector.create(103,0,0)},
+            data=typed("LootItemEntityData",{LootType=8})}
+        t=scanToDispatch()
+        loose[1].isValid=false
+        step(t+2)
+        assert(m.confirmed==0 and m.gear.backpack.gone==1 and m.gear.backpack.unreadable==1)
+        print("PASS medical, plate, vest, backpack, gadget and throwable receipts require inventory evidence")
+        setup()
+        loose[1]=rifle(963,103.2)
+        testPerception.IsSightBlocked=function(from,to) return math.abs(from.z)<0.01 and to.x>102.2 and math.abs(to.z)<0.01 end
+        for i=1,25 do
+            step(i/10)
+            if s.sideGoal then break end
+        end
+        assert(s.sideGoal and m.sideSteps==1 and m.presses==0)
+        tf.trans=s.sideGoal
+        tf.forward=vector.normalize(loose[1].transform.trans-tf.trans)
+        for i=26,36 do step(i/10) end
+        assert(m.gunSubmitted==1 and m.gunGains==0)
+        print("PASS alternate clear viewpoint around a blocked pickup without interaction through a wall")
+        setup()
+        local originalData,originalTransform=box.data,box.transform
+        box.data=typed("DakarInteractionEntityData",{DisableOnInteraction=true,HoldInteractionTime=0,
+            HoldToInteractTime=0.9,UsePointLocal=vector.create(0,0,1.8),
+            InteractionUsageConstraints={InputAction=1573615674,UseWithinRadius=2,UseWithinAngle=75,FacingInteractorAngle=30}})
+        box.transform={trans=vector.create(105,0.75,0),forward=-forward,up=vector.create(0,1,0),right=vector.create(0,0,1)}
+        box.isEnabled=true
+        for i=1,70 do
+            step(i/10)
+            if s.sideGoal then
+                tf.trans=s.sideGoal
+                tf.forward=vector.normalize(s.item.aimAt-tf.trans)
+            end
+            if m.boxRetries>0 then break end
+        end
+        assert(m.boxPrompts==2 and m.boxRetries==1 and m.boxNoDrop==1 and m.sideSteps==1 and m.containerGains==0)
+        assert(s.item.hold==0.9 and math.abs(s.item.aimAt.x-103.2)<0.01)
+        local opened=s.drop.started
+        box.isEnabled=false
+        loose[1]=rifle(964,104.4)
+        for i=1,55 do
+            step(opened+i/10)
+            if m.handoffs>0 and m.containerGains>0 then break end
+        end
+        assert(m.handoffs==1 and m.containerGains==1 and m.boxRetries==1 and not down)
+        print("PASS empty-SID stock profile, offset approach, alternate-side retry and independently verified opening")
+        box.data,box.transform,box.isEnabled=originalData,originalTransform,false
+        pm.ReadFirestormLoot,pm.TryFirestormPickup=nil,nil
         index.Reset()
     end
     env.SoldierWeaponData,env.EntryInputActionEnum,testPerception.IsSightBlocked=nil,nil,nil

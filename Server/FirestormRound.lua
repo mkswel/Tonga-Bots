@@ -6,7 +6,7 @@ local EXIT_START, EXIT_END = 20, 50
 local phase, locked, plans, zone, route, planes, stats
 local nextRead, nextReport, nextBoard, nextExit, flightAt, lastFlight
 local log, load, worst, lastZone, lastSignal, previousRoute, movingAt, flightVehicle
-local transports, nextTerrain, groundBudget, hasGround, peaks, priority
+local transports, nextTerrain, groundBudget, glideBudget, hasGround, peaks, priority
 local function peak(key, start)
     peaks[key] = math.max(peaks[key] or 0, (os.clock()-start)*1000)
 end
@@ -63,13 +63,16 @@ function Round.Reset(bots, notice, over)
     transports, nextTerrain, hasGround, peaks = {}, 0, false, {}
     groundBudget = budget(0.02)
     groundBudget.expiry = 0.85
+    glideBudget=budget(0.035)
+    glideBudget.expiry=0.85
     Resources.Reset()
     priority, roundAt = nil, nil
     searchBudget, rotationBudget, upgradeBudget = budget(0.025), budget(0.02), budget(0.05)
     localBudget = budget(0.02)
     stats = { shore=0, assignments=0, visits=0, detours=0, boarded=0, refused=0, attempts=0, exits=0, jumps=0, drops=0, dropRetries=0, dropFailures=0, landed=0,
         safe=0, blocked=0, sea=0, invalidArea=0, nativeExits=0, waterLandings=0, airResources=0, airLosses=0, missing=0, airRays=0, failedPath=0, offMesh=0, outside=0, wet=0,
-        chutes=0, eliminated=0, snaps=0, misses=0, reads=0, stalled=0, localGround=0 }
+        chutes=0, eliminated=0, snaps=0, misses=0, reads=0, stalled=0, localGround=0,
+        glideRays=0, wetGlides=0, corrections=0 }
     if notice then transition(over and "RoundOver" or "Loading") end
 end
 
@@ -564,61 +567,106 @@ local function resourceLanding(bot,s,feet,now,water)
     return site and site.at or nil
 end
 
-local function dryAt(feet,water)
-    if water and water.Depth then
-        local depth = water.Depth(feet.x,feet.y,feet.z)
-        return (depth or 0) < 1.4
+-- Resolve the actual ground at a proposed position. A floating marker,
+-- a roof above a low canopy and the seabed are not interchangeable.
+local function glideGround(bot,feet,p,now,water)
+    local flags=bit32.bor(RayCastFlags.DontCheckCharacter,RayCastFlags.DontCheckRagdoll,
+        RayCastFlags.DontCheckWater,RayCastFlags.DontCheckPhantoms)
+    stats.glideRays+=1
+    local hit=RaycastManager:Raycast(vector.create(p.x,feet.y+1,p.z),vector.create(p.x,-200,p.z),flags)
+    local g=hit and hit.position
+    if not g or g.y>feet.y+0.5 or Game:IsOutsideCombatArea(g,bot.player.teamId) then return end
+    local surface=NavMesh:GetWaterSurface(g)
+    if (surface and surface>g.y+0.1) or (water and water.IsDeep and water.IsDeep(g)) then
+        stats.wetGlides+=1
+        return nil,true
     end
-    return not (water and water.IsDeep and water.IsDeep(feet))
+    if Round.CanRoam(feet,g,now) then return g end
 end
 
-local function safeCurrentLanding(bot,feet,now,water)
-    return dryAt(feet,water) and Round.CanRoam(feet,feet,now)
-        and not Game:IsOutsideCombatArea(feet,bot.player.teamId)
-end
-
-local function chooseLanding(bot, s, feet, now, water)
-    local c = zone and now-zone.at <= 2 and zone.current
-    if s.aimed and (not c or s.knownCircle) and (s.landing or now < (s.nextAirTarget or 0)) then return end
-    if c and not s.knownCircle and s.landing and
-        (s.landing.x-feet.x)*(c.x-feet.x)+(s.landing.z-feet.z)*(c.z-feet.z)<0 then
-        s.landing = safeCurrentLanding(bot,feet,now,water) and feet or nil
-    end
-    if now < nextTerrain or not RaycastManager.Raycast then return end
-    nextTerrain = now + 0.06
-    s.aimed, s.knownCircle = true, c ~= nil
-    local resource = resourceLanding(bot,s,feet,now,water)
+local function chooseLanding(bot,s,feet,now,water)
+    local c=zone and now-zone.at<=2 and zone.current
+    if s.aimed and (not c or s.knownCircle) and (s.landing or now<(s.nextAirTarget or 0)) then return end
+    if now<nextTerrain or not RaycastManager.Raycast then return end
+    nextTerrain=now+0.06
+    s.aimed,s.knownCircle=true,c~=nil
+    if s.landing and not Round.CanRoam(feet,s.landing,now) then s.landing=nil end
+    local resource=resourceLanding(bot,s,feet,now,water)
+    local land
     if resource then
-        s.landing, s.floor = resource, resource.y
-        return
+        land=glideGround(bot,feet,resource,now,water)
+        if not land then s.airResource=nil end
     end
-    local dx, dz = s.plan.dx, s.plan.dz
-    if s.inland then dx, dz = s.inland.x, s.inland.z end
-    local length = 140 + 90*math.random()
-    if c then
-        dx, dz = c.x-feet.x, c.z-feet.z
-        local d = math.sqrt(dx*dx+dz*dz)
-        if d < 12 then dx, dz = s.plan.dx, s.plan.dz
-        else length = math.min(length, d*0.85) end
-        length = math.min(length, c.radius*0.6)
+    if not land then
+        local dx,dz=s.plan.dx,s.plan.dz
+        if s.inland then dx,dz=s.inland.x,s.inland.z end
+        local length=140+90*math.random()
+        if c then
+            dx,dz=c.x-feet.x,c.z-feet.z
+            local d=math.sqrt(dx*dx+dz*dz)
+            if d<12 then dx,dz=s.plan.dx,s.plan.dz
+            else length=math.min(length,d*0.85) end
+            length=math.min(length,c.radius*0.6)
+        end
+        local angle=math.atan2(dz,dx)+(s.angle or 0)
+        land=glideGround(bot,feet,feet+vector.create(math.cos(angle)*length,0,math.sin(angle)*length),now,water)
     end
-    local angle = math.atan2(dz,dx) + (s.angle or 0)
-    local candidate = feet + vector.create(math.cos(angle)*length,0,math.sin(angle)*length)
-    local land = landBelow(candidate)
-    if land and (not c or (land.x-c.x)^2+(land.z-c.z)^2<=c.radius^2)
-        and not Game:IsOutsideCombatArea(land,bot.player.teamId)
-        and not (water and water.IsDeep and water.IsDeep(land)) then
-        s.landing, s.floor = land, land.y
-    elseif c and (not s.landing or (s.landing.x-feet.x)*dx+(s.landing.z-feet.z)*dz < 0)
-        and safeCurrentLanding(bot,feet,now,water) then
-        s.landing = feet
+    if land then
+        s.landing,s.floor=land,land.y
     elseif not s.landing then
-        s.airSearchCount = (s.airSearchCount or 0) + 1
-        s.airBaseAngle = s.airBaseAngle or s.angle or 0
-        local offsets = {math.rad(55),-math.rad(55),math.rad(110),-math.rad(110),math.pi}
-        s.angle = s.airBaseAngle + offsets[(s.airSearchCount-1)%#offsets+1]
-        s.nextAirTarget = now + 0.45
+        s.airSearchCount=(s.airSearchCount or 0)+1
+        s.airBaseAngle=s.airBaseAngle or s.angle or 0
+        local offsets={0.96,-0.96,1.92,-1.92,math.pi}
+        s.angle=s.airBaseAngle+offsets[(s.airSearchCount-1)%#offsets+1]
+        s.nextAirTarget=now+0.45
     end
+end
+
+-- One projected ground ray and at most one recovery ray per FIFO turn.
+-- Leave the aircraft sampling and ground-contact queues independent.
+local function correctGlide(bot,s,feet,now,water)
+    if not s.aimed or not s.y or feet.y>=s.y-0.01 or not RaycastManager.Raycast or now<(s.glideAt or s.left+0.8)
+        or not takeSlot(glideBudget,s,now) then return end
+    local start=os.clock()
+    local target=s.landing
+    local alt=math.max(0,feet.y-(s.floor or 0))
+    local low=alt<65 or s.state=="Parachuting"
+    s.glideAt=now+(low and 0.65 or 1.45)
+    local delta=target and target-feet or vector.create(0,0,0)
+    local dir=vector.create(delta.x,0,delta.z)
+    local range=vector.magnitude(dir)
+    if range>0.01 then dir/=range end
+    local move=s.glideFeet and (feet-s.glideFeet)/math.max(0.1,now-s.glideTime) or vector.create(0,0,0)
+    s.glideFeet,s.glideTime=feet,now
+    local drift=vector.create(move.x,0,move.z)
+    local speed=vector.magnitude(drift)
+    if speed>24 then drift*=24/speed end
+    local ahead=feet+drift*(low and 1.15 or 1.6)+dir*math.min(range*0.5,low and 6 or 14)
+    local dry,wet=glideGround(bot,feet,ahead,now,water)
+    local tooFar=low and range>math.max(18,alt*2.2)
+    if dry and target and not tooFar and Round.CanRoam(feet,target,now) then
+        s.lastDry=dry
+    else
+        local safe=dry
+        if not safe then
+            safe=glideGround(bot,feet,feet,now,water)
+            if safe then s.lastDry=safe end
+        end
+        local function closer(p)
+            if not p or not Round.CanRoam(feet,p,now) or p.y>feet.y+0.5 then return end
+            local function d(q) return (q.x-feet.x)^2+(q.z-feet.z)^2 end
+            if not safe or d(p)<d(safe) then safe=p end
+        end
+        closer(s.lastDry)
+        closer(s.dropRoute and s.dropRoute.ground)
+        if target and not tooFar and not dry then closer(target) end
+        if safe and safe~=target then
+            s.landing,s.floor,s.airResource=safe,safe.y,nil
+            stats.corrections+=1
+        end
+        if wet then s.brakeUntil=now+0.65 end
+    end
+    peak("terrain",start)
 end
 
 function Round.Air(bot, tf, now, dt, steering, flags, water)
@@ -634,6 +682,7 @@ function Round.Air(bot, tf, now, dt, steering, flags, water)
     else
         s.groundSpawn=nil
         chooseLanding(bot, s, feet, now, water)
+        correctGlide(bot,s,feet,now,water)
     end
     s.chuteDelay = s.chuteDelay or 8 + math.random()*9.9
     if s.groundSpawn then
@@ -641,16 +690,17 @@ function Round.Air(bot, tf, now, dt, steering, flags, water)
     elseif s.landing then
         local dx, dz = s.landing.x - feet.x, s.landing.z - feet.z
         local d2 = dx*dx + dz*dz
-        if d2 > 12^2 then
+        if d2 > 3^2 then
             steering.Face(bot, tf, dx, dz, dt)
-            bot.move.forward = d2 > 45^2 and 0.8 or 0.35
+            local facing=not tf.forward or tf.forward.x*dx+tf.forward.z*dz>0.3*math.sqrt(d2)
+            bot.move.forward = facing and (d2>45^2 and 0.8 or d2>12^2 and 0.45 or 0.22) or 0
         else
             bot.move.forward = 0
         end
     else
         local dx,dz = s.inland and s.inland.x or s.plan.dx,s.inland and s.inland.z or s.plan.dz
         steering.Face(bot, tf, dx, dz, dt)
-        bot.move.forward = 0.35
+        bot.move.forward = now<(s.brakeUntil or 0) and 0 or 0.35
     end
     if now >= s.checkAt or (not s.pressed and elapsed >= s.chuteDelay and elapsed<=18 and s.state=="FreeFall" and s.at ~= now) then
         s.checkAt = now + 0.18 + load * 0.08
@@ -773,7 +823,7 @@ function Round.Search(bot, feet, now, water)
     if s.site and Resources.CaptureComplete(s.site,bot.player.teamId) then
         abandon(s, now, true)
     elseif s.site and (not Resources.Follow(s.site, now) or not Round.CanRoam(feet, s.site.at, now)
-        or (s.site.need and s.inv and Resources.Need(s)~=s.site.need)
+        or not Resources.WantsSite(s,s.site)
         or (s.site.capture and (not s.site.enabled or s.site.locked or s.site.captureEnabled==false))
         or Resources.IsDeep(s.site,now,water)) then
         abandon(s, now, false)
@@ -1081,8 +1131,9 @@ function Round.Report(now, bots, elapsed)
         stats.attempts, stats.exits, stats.nativeExits, stats.drops, stats.dropRetries, stats.dropFailures, stats.jumps, counts.FreeFall + counts.Parachuting,
         stats.chutes, stats.landed, stats.waterLandings, stats.airResources, stats.airRays,stats.localGround))
     if counts.OnPlane > 0 or counts.FreeFall + counts.Parachuting > 0 or not stats.reportedLanding then
-        log(string.format("Firestorm schedule: elapsed=%.2f firstExit=%.2f lastExit=%.2f presses=%d minDelay=%.2f maxDelay=%.2f",
-            now-roundAt, stats.firstExit or -1, stats.lastExit or -1, stats.presses or 0, stats.minDelay or -1, stats.maxDelay or -1))
+        log(string.format("Firestorm schedule: elapsed=%.2f firstExit=%.2f lastExit=%.2f presses=%d minDelay=%.2f maxDelay=%.2f glideRays=%d wetGlides=%d corrections=%d",
+            now-roundAt, stats.firstExit or -1, stats.lastExit or -1, stats.presses or 0, stats.minDelay or -1, stats.maxDelay or -1,
+            stats.glideRays,stats.wetGlides,stats.corrections))
         stats.reportedLanding = stats.landed > 0
     end
     log(string.format("Firestorm movement: stage=%d outside=%d rotating=%d alive=%d downed=%d eliminated=%d preLanding=%d missing=%d",
@@ -1099,6 +1150,17 @@ function Round.Report(now, bots, elapsed)
         log(string.format("Firestorm resources: sites=%d special=%d assignments=%d visits=%d detours=%d errors=%d scan=%.2fms guns=%d ammo=%d",
             active, special, stats.assignments, stats.visits, stats.detours, errors, peaks.resources or 0,guns,ammo))
         local m = Resources.Metrics()
+        log(string.format("Firestorm crates: prompts=%d anchors=%d retries=%d interrupted=%d noDrop=%d handoffs=%d opened=%d sideSteps=%d",
+            m.boxPrompts,m.boxAnchors,m.boxRetries,m.boxInterrupted,m.boxNoDrop,m.handoffs,m.containerGains,m.sideSteps))
+        log(string.format("Firestorm supply: secondTries=%d select=%d submitted=%d secondGains=%d swaps=%d gunRetry=%d retryGains=%d liveAfter=%d spentAfter=%d unknownAfter=%d ammoMatch=%d ammoOther=%d ammoUnknown=%d ammoNoChange=%d",
+            m.secondTries,m.secondSelect,m.secondSubmitted,m.secondGains,m.secondSwaps,m.gunRetry,m.gunRetryGains,
+            m.gunLiveAfterGain,m.gunSpentAfterGain,m.gunUnknownAfterGain,m.ammoMatched,m.ammoOther,m.ammoUnknown,m.ammoNoChange))
+        local gear={}
+        for _,kind in ipairs({"health","armor","vest","backpack","gadget","throwable"}) do
+            local g=m.gear[kind]
+            table.insert(gear,string.format("%s=%d/%d/%d/%d/%d",kind,g.tries,g.submitted,g.gains,g.gone,g.unreadable))
+        end
+        log("Firestorm gear: "..table.concat(gear," "))
         log(string.format("Firestorm field: armed=%d moving=%d hold=%d approaching=%d details=%d unknown=%d attempts=%d gains=%d doors=%d heal=%d plate=%d recover=%d",
             armed,moving,held,approaching,m.details,m.unknown,m.attempts,m.confirmed,m.doors,m.heal,m.plate,m.recover))
         log(string.format("Firestorm pickup: empty=%d selected=%d interactions=%d aim=%d/%d ready=%d gunReads=%d ammoReads=%d hints=%d suppressed=%d unplaced=%d visual=%d weaponAssets=%d ammoTypes=%d ammoClasses=%d rangeData=%d angleData=%d durationData=%d gunTries=%d ammoTries=%d boxes=%d boxGains=%d pressed=%d retries=%d noChange=%d gunGains=%d ammoGains=%d blocked=%d",

@@ -84,6 +84,15 @@ local function weaponName(w)
     return d and (d.Name or d.name) or w.name
 end
 
+local function ammoInfo(w)
+    local d=w.data
+    if not d or not SoldierWeaponData or not matches(d,"SoldierWeaponData") then return end
+    d=SoldierWeaponData(d)
+    local ok,class=pcall(function() return d.WeaponClass end)
+    local read,pool=pcall(function() return d.SharedAmmoType end)
+    return ok and class or nil,read and pool or nil
+end
+
 local function checkRemoval(s,now)
     local proof = s.gunProof
     if not proof or now<proof.nextCheck then return end
@@ -94,6 +103,10 @@ local function checkRemoval(s,now)
         Resources.Disable(proof.item,now,1.75)
     elseif now>=proof.deadline or not proof.source or not proof.identity then
         m.gunUnverified += 1
+        local status=Resources.PayloadState(proof)
+        if status==1 then m.gunLiveAfterGain+=1
+        elseif status==-8 then m.gunSpentAfterGain+=1
+        else m.gunUnknownAfterGain+=1 end
     else
         proof.nextCheck=now+0.25
         return
@@ -101,7 +114,7 @@ local function checkRemoval(s,now)
     s.gunProof=nil
 end
 
-local function finishGain(s,attempt,now,openedContainer,gun)
+local function finishGain(s,attempt,now,gun)
     local item=attempt.item
     if gun and not item.loose then
         -- A nearby generic prompt can disappear without consuming a gun.
@@ -109,14 +122,16 @@ local function finishGain(s,attempt,now,openedContainer,gun)
     elseif gun then
         s.gunProof={item=item,source=attempt.source,identity=attempt.identity,nextCheck=now,deadline=now+2}
         checkRemoval(s,now)
-    elseif openedContainer or Resources.GroundState(attempt)=="gone" then
+    elseif Resources.GroundState(attempt)=="gone" then
         Resources.Disable(item,now,1.75)
     end
     if item.owner==s then
         -- Ammo can be taken partially or from an adjacent stack. Leave the
         -- live pickup in circulation after a brief refresh interval.
         item.owner,item.reserved=nil,nil
-        item.blocked=now+2
+        -- Do not dispatch on the same gun again while its removal is
+        -- unverified. This is a navigation cooldown, never a receipt.
+        item.blocked=math.max(item.blocked or 0,now+(gun and attempt.submitted and 60 or 2))
     end
 end
 
@@ -134,11 +149,21 @@ local function readDirection(weapon,feet,eyeHeight,aim)
     return vector.dot(dir,to)/length
 end
 
-local function inspect(bot, list, now, hand)
+-- Only compare directly observable numeric upgrades. Some builds expose
+-- neither a backpack nor a vest level on the soldier.
+local function upgradeLevel(soldier,kind)
+    local key=kind=="vest" and "armorVestLevel" or "backpackLevel"
+    local ok,n=pcall(function() return soldier[key] end)
+    if ok and type(n)=="number" and n>=0 then return n end
+end
+
+local function inspect(bot, list, now, hand,soldier)
     local s = bot.dakar
     local inv = s.inv
     inv.nextRead = now + 0.36 + bot.player.id%7*0.025
     inv.gadget, inv.throwable, inv.plate, inv.medicine = 0,0,nil,nil
+    inv.plates,inv.meds=0,0
+    local firstSlot
     local firearms,mask,placeholders,unknown = 0,0,0,0
     inv.rounds,inv.guns,inv.wanted = 0,0,nil
     bot.loadoutNames = bot.loadoutNames or {}
@@ -169,6 +194,13 @@ local function inspect(bot, list, now, hand)
             local ok,name,bullet = pcall(weaponName,w)
             inv.data[slot],inv.checked[slot] = w.data,true
             inv.bullet[slot] = ok and bullet==true
+            if slot<=1 then
+                local read,class,pool=pcall(ammoInfo,w)
+                inv.classes[slot],inv.ammoPools[slot]=nil,nil
+                if read and (n>0 or inv.bullet[slot]) then
+                    inv.classes[slot],inv.ammoPools[slot]=class,pool
+                end
+            end
             bot.loadoutNames[slot] = ok and type(name)=="string" and name or nil
             if bot.combat.weaponInfo then bot.combat.weaponInfo[slot] = nil end
             if bot.antiTank and (slot==2 or slot==5) then bot.antiTank.missile = nil end
@@ -178,6 +210,7 @@ local function inspect(bot, list, now, hand)
         elseif not w and inv.checked[slot] then
             inv.data[slot], inv.checked[slot], bot.loadoutNames[slot] = nil,nil,nil
             inv.bullet[slot] = nil
+            inv.classes[slot],inv.ammoPools[slot]=nil,nil
         end
         if slot<=1 and w then
             local name = bot.loadoutNames[slot] or ""
@@ -185,7 +218,12 @@ local function inspect(bot, list, now, hand)
                 placeholders += 1
             elseif n>0 or inv.bullet[slot] then
                 firearms += 1
+                firstSlot=firstSlot or slot
                 if n>0 then
+                    -- Retain the observed gun when the last round is fired
+                    -- and the host omits projectile data. Cleared on a
+                    -- different asset or empty slot by the checks above.
+                    if w.data then inv.bullet[slot]=true end
                     inv.rounds += n
                     inv.guns += 1
                     inv.wanted = inv.wanted or slot
@@ -197,14 +235,16 @@ local function inspect(bot, list, now, hand)
         if n>0 and slot>1 then
             local name = string.lower(bot.loadoutNames[slot] or ""):gsub("[^a-z0-9]","")
             if name:find("armorplate",1,true) or name:find("armourplate",1,true) then
-                inv.plate = slot
+                inv.plate,inv.plates = slot,inv.plates+n
             elseif name:find("healingitem",1,true) or name:find("dakarsyringe",1,true) then
-                inv.medicine = slot
+                inv.medicine,inv.meds = slot,inv.meds+n
             elseif slot==6 then inv.throwable = n
             elseif slot==2 or slot==5 then inv.gadget += n end
         end
     end
     inv.firearms,inv.mask,inv.readable = firearms,mask,list~=nil
+    inv.freeGun=list and not inv.handOnly and firearms==1 and unknown==0 and (1-firstSlot) or nil
+    if list and firearms==0 then s.firstGunAsset,s.firstGunId=nil,nil end
     inv.placeholders,inv.unknown = placeholders,unknown
     inv.primary = inv.checked[0] and bot.loadoutNames[0] or nil
     inv.secondary = inv.checked[1] and bot.loadoutNames[1] or nil
@@ -212,14 +252,14 @@ local function inspect(bot, list, now, hand)
     local attempt = s.pending
     if attempt then
         local kind = attempt.item.kind
-        local newGun = firearms>attempt.firearms
-        local moreAmmo = inv.rounds>attempt.rounds
-        local changedGear = (kind=="armor" and inv.plate~=nil and attempt.plate==nil)
-            or (kind=="health" and inv.medicine~=nil and attempt.medicine==nil)
+        local newGun = firearms>attempt.firearms and (not attempt.second or (list~=nil and not inv.handOnly))
+        local moreAmmo = firearms==attempt.firearms and inv.rounds>attempt.rounds
+        local upgrade=attempt.level and upgradeLevel(soldier,kind)
+        local changedGear = (kind=="armor" and inv.plates>attempt.plates)
+            or (kind=="health" and inv.meds>attempt.meds)
+            or (upgrade and upgrade>attempt.level)
             or (kind=="gadget" and inv.gadget>attempt.gadget)
             or (kind=="throwable" and inv.throwable>attempt.throwable)
-        local openedContainer = kind=="container" and attempt.pressed
-            and Resources.ContainerOpened(attempt.item,attempt.started,now)
         local gun = kind=="weapon" or kind=="sidearm" or kind=="unknown"
         if attempt.pressed and not attempt.slotChanged and list and (mask~=attempt.mask
             or inv.primary~=attempt.primary or inv.secondary~=attempt.secondary or newGun) then
@@ -227,23 +267,42 @@ local function inspect(bot, list, now, hand)
             Resources.Metrics().slotChanges += 1
         end
         if attempt.pressed and ((gun and newGun)
-            or ((kind=="ammo" or kind=="unknown") and moreAmmo) or changedGear or openedContainer) then
+            or ((kind=="ammo" or kind=="unknown") and moreAmmo) or changedGear) then
             local m = Resources.Metrics()
             m.confirmed += 1
             if gun and newGun then
                 m.gunGains += 1
+                if attempt.second then m.secondGains+=1
+                else s.firstGunAsset,s.firstGunId=attempt.item.weaponAsset,attempt.identity end
+                if attempt.retry then m.gunRetryGains+=1 end
                 if inv.handOnly then m.gunHandOnly+=1 end
             end
-            finishGain(s,attempt,now,openedContainer,gun and newGun)
+            if changedGear then m.gear[kind].gains+=1 end
+            finishGain(s,attempt,now,gun and newGun)
             if (kind=="ammo" or kind=="unknown") and moreAmmo and not newGun then m.ammoGains += 1 end
-            if kind=="container" then m.containerGains = (m.containerGains or 0) + 1 end
-            if kind~="container" and kind~="unknown" then s.cool[kind] = now+45 end
+            if gun and newGun then
+                s.cool.weapon,s.cool.sidearm=now+2.5,now+2.5
+            elseif kind~="container" and kind~="unknown" then s.cool[kind] = now+45 end
             if kind=="armor" then s.plateUntil = now+12 end
             if kind=="ammo" and moreAmmo then inv.ammoAtPickup = inv.rounds end
             s.pending = nil
         elseif now>=attempt.untilAt then
             if attempt.pressed then
                 Resources.Metrics().timeouts += 1
+                if kind=="ammo" then Resources.Metrics().ammoNoChange+=1 end
+                local gear=Resources.Metrics().gear[kind]
+                if gear then
+                    local gone=Resources.GroundState(attempt)=="gone"
+                    if gone then gear.gone+=1 end
+                    if (kind=="vest" or kind=="backpack") and not upgrade then gear.unreadable+=1 end
+                    s.cool[kind]=now+(gone and 45 or 8)
+                end
+                if attempt.second then
+                    -- A replacement in one slot is not a second gun. Do not
+                    -- keep swapping a working primary on a full/locked kit.
+                    if attempt.slotChanged and firearms==1 then Resources.Metrics().secondSwaps+=1 end
+                    s.cool.weapon,s.cool.sidearm=now+20,now+20
+                end
                 if kind=="weapon" or kind=="sidearm" then
                     local m,state = Resources.Metrics(),Resources.GroundState(attempt)
                     m.gunNoChange += 1
@@ -347,6 +406,29 @@ local function shouldEscape(s,target,lastSeen,hurt,distance,health)
     return s.fleeDecision == true
 end
 
+-- The interaction and the dropped loot come from different iterators. An
+-- immediate handoff must not erase the observation of a later disabled box.
+local function checkBox(s,now)
+    local drop=s.boxProof
+    if not drop or now<drop.observeAt then return end
+    drop.observeAt=now+0.3
+    local box=drop.box
+    if now>drop.untilAt then
+        s.boxProof=nil
+        return
+    end
+    if not drop.fresh and (now>=drop.ready or box.disabledAt) then
+        drop.fresh=Resources.FreshDrop(box,drop.started,now)
+    end
+    if drop.fresh and not box.consumed and Resources.ContainerOpened(box,drop.started,now,true) then
+        local m=Resources.Metrics()
+        m.confirmed,m.containerGains=m.confirmed+1,m.containerGains+1
+        Resources.Disable(box,now,1.75)
+        if s.pending and s.pending.item==box then s.pending=nil end
+        s.boxProof=nil
+    end
+end
+
 function Field.Prepare(bot,soldier,now)
     local s = bot.dakar
     if s.receipt then
@@ -356,11 +438,12 @@ function Field.Prepare(bot,soldier,now)
     end
     s.precise,s.pickupHeld = false,false
     if not s.inv then
-        s.inv,s.cool = {nextRead=0,data={},checked={},bullet={}},{}
+        s.inv,s.cool = {nextRead=0,data={},checked={},bullet={},classes={},ammoPools={}},{}
         s.fieldAt = now+bot.player.id%11*0.035
     end
     local inv = s.inv
     if s.gunProof then checkRemoval(s,now) end
+    if s.boxProof then checkBox(s,now) end
     inv.health = Perception.HealthFraction(soldier.health,soldier.maxHealth)
     local height=Perception.EyeHeight(soldier.pose or 0)
     if s.eyeHeight~=height then
@@ -412,7 +495,7 @@ function Field.Prepare(bot,soldier,now)
         local list = wc and wc.weapons
         inv.component = wc~=nil
         inv.current = current
-        inspect(bot,list,now,wc and wc.currentWeapon)
+        inspect(bot,list,now,wc and wc.currentWeapon,soldier)
     end
     if not s.armed and inv.guns>0 then
         bot.combat.primaryCheckTimer=0
@@ -427,29 +510,40 @@ function Field.Prepare(bot,soldier,now)
     end
 end
 
-local function score(s,kind,now)
+local function score(s,kind,now,item,box,feet)
     local inv = s.inv
-    if (s.cool[kind] or 0)>now then return end
+    if (s.cool[kind] or 0)>now and not (kind=="ammo" and inv.rounds==0) then return end
     local need = Resources.Need(s)
-    if need and s.site and s.site.need==need and Resources.Valid(s.site,now)
+    if need and not box and kind~="container" and s.site and s.site.need==need and Resources.Valid(s.site,now)
+        and item and flat(feet,item.aimAt or item.at)>9
         and not (need=="gun" and (kind=="weapon" or kind=="sidearm"))
         and not (need=="ammo" and kind=="ammo") and inv.health>=0.65 then return end
     if kind=="weapon" or kind=="sidearm" then
-        if not s.armed and inv.firearms==0 then return -2400 end
+        if not s.armed and inv.firearms==0 then return -3600 end
+        if inv.freeGun~=nil and item and item.loose and item.source and item.identity~=s.firstGunId then
+            return s.firstGunAsset and item.weaponAsset==s.firstGunAsset and -180 or -680
+        end
         return
     elseif kind=="ammo" then
         if inv.firearms>0 and inv.rounds==0 then return -2800 end
-        if inv.firearms>0 and not inv.ammoAtPickup and inv.rounds<60 then return -400 end
+        if inv.firearms>0 and not inv.ammoAtPickup and inv.rounds<60 then return inv.rounds<18 and -1200 or -400 end
     elseif kind=="health" then
-        if not inv.medicine then return inv.health<0.75 and -1400 or -100 end
+        if not inv.medicine then return inv.health<0.75 and -1400 or -550 end
     elseif kind=="armor" then
-        if not inv.plate then return -300 end
-    elseif kind=="vest" then return -500
+        if not inv.plate then return -650 end
+    elseif kind=="vest" then return -720
     elseif kind=="gadget" then
-        if inv.gadget==0 then return -80 end
+        if inv.gadget==0 then return -360 end
     elseif kind=="throwable" then
-        if inv.throwable==0 then return -80 end
-    elseif kind=="backpack" or kind=="container" then return 0
+        if inv.throwable==0 then return -340 end
+    elseif kind=="container" then
+        if need and s.site and s.site.need==need and Resources.Valid(s.site,now) then
+            -- A distant reservation may be stale. Allow a real crate at
+            -- arm's reach, but never divert for a static spawn point.
+            if item.scan.kind=="ServerLootPoint" or flat(feet,item.aimAt or item.at)>4 then return end
+        end
+        return need and -200 or 0
+    elseif kind=="backpack" then return -480
     elseif kind=="unknown" and not s.armed then return 100 end
     return nil
 end
@@ -466,6 +560,8 @@ local function release(s,now,delay)
     s.reachAt,s.obstructed,s.alignedAt,s.backOut,s.retryApproach,s.entry = nil,nil,nil,nil,nil,nil
     s.precise,s.nearDeadline,s.holdUntil,s.checkedFeet,s.pickupHeld = nil,nil,nil,nil,nil
     s.alignedRay,s.crouchAt=nil,nil
+    s.selectEmptyAt=nil
+    s.sideGoal,s.sideTries,s.sideUntil,s.sideAt,s.sideDone=nil,nil,nil,nil,nil
     -- Despawning the object can precede the weapon component update.
     -- Keep only an input actually sent, until its original deadline.
     if s.pending and not s.pending.pressed then s.pending=nil end
@@ -527,14 +623,17 @@ function Field.Pressed(bot)
             if s.inv.current==7 then m.gunMelee+=1 end
         end
         if pending.item.kind=="container" then
-            s.drop = {at=pending.item.at,box=pending.item,started=pending.started,ready=s.holdUntil,
-                untilAt=pending.untilAt,nextCheck=pending.started+0.2}
+            if pending.item.scan.kind=="ServerLootPoint" then m.boxAnchors+=1 else m.boxPrompts+=1 end
+            if pending.retry then m.boxRetries+=1 end
+            s.drop = {at=pending.item.aimAt or pending.item.at,box=pending.item,started=pending.started,ready=s.holdUntil,
+                untilAt=pending.untilAt,nextCheck=pending.started+0.2,observeAt=pending.started+0.2}
+            s.boxProof=s.drop
             Resources.ExpectDrops(pending.started)
         elseif pending.item.loose then m.loosePresses += 1 end
     end
 end
 
-local function startUse(s,item,now)
+local function startUse(s,item,now,soldier)
     local inv,m = s.inv,Resources.Metrics()
     local minimum = s.retryApproach and 1.25 or 0.55
     -- A stock, instant loose pickup gets a short press and release first.
@@ -547,17 +646,30 @@ local function startUse(s,item,now)
     s.sent,s.holdUntil = true,now+duration
     s.auto = nil
     s.pending = {item=item,source=item.source,identity=item.identity,firearms=inv.firearms,rounds=inv.rounds,
-        primary=inv.primary,secondary=inv.secondary,mask=inv.mask,plate=inv.plate,medicine=inv.medicine,
+        primary=inv.primary,secondary=inv.secondary,mask=inv.mask,plates=inv.plates,meds=inv.meds,
         gadget=inv.gadget,throwable=inv.throwable,started=now,
         retry=s.retryApproach == true,
         untilAt=math.max(now+1.3,s.holdUntil+(item.kind=="container" and 8 or 0.75))}
+    if m.gear[item.kind] then
+        m.gear[item.kind].tries+=1
+        if item.kind=="vest" or item.kind=="backpack" then s.pending.level=upgradeLevel(soldier,item.kind) end
+    end
     if item.loose and item.source and item.identity and item.kind~="unknown" and item.kind~="container" then
         s.pending.nativeAt=s.holdUntil+0.10
     end
     m.attempts += 1
     m.inputReady += 1
-    if item.kind=="weapon" or item.kind=="sidearm" then m.gunTries += 1
-    elseif item.kind=="ammo" then m.ammoTries += 1
+    if item.kind=="weapon" or item.kind=="sidearm" then
+        m.gunTries += 1
+        if inv.freeGun~=nil then
+            s.pending.second=true
+            m.secondTries+=1
+        end
+        if s.retryApproach then m.gunRetry+=1 end
+    elseif item.kind=="ammo" then
+        m.ammoTries += 1
+        local fit=Resources.AmmoFit(inv,item)
+        if fit>0 then m.ammoMatched+=1 elseif fit<0 then m.ammoOther+=1 else m.ammoUnknown+=1 end
     elseif item.kind=="container" then m.containerTries += 1 end
     inv.nextRead = now+0.15
     -- An unanswered request only cools down this entity, never every
@@ -637,6 +749,8 @@ local function requestNative(bot,soldier,feet,now,aligned)
         return
     end
     m.submitted+=1
+    if a.second then m.secondSubmitted+=1 end
+    if m.gear[item.kind] then m.gear[item.kind].submitted+=1 end
     if item.kind=="weapon" or item.kind=="sidearm" then m.gunSubmitted+=1 end
     a.submitted=true
     a.untilAt=math.max(a.untilAt,now+1.5)
@@ -677,7 +791,7 @@ local function useNearby(bot,soldier,tf,now,dt,item,d)
     local aimed = Field.PickupAimAligned(bot,feet,p,eyeHeight,item)
     local desired = pickupDistance(item,s.retryApproach)
     if container then desired=math.min(desired,1.35) end
-    local threshold = math.max(item.loose and math.cos(math.rad(3)) or 0.90,pickupFacing(item))
+    local threshold = math.max((item.loose or container) and math.cos(math.rad(3)) or 0.90,pickupFacing(item))
     if not s.sent and (d>desired or horizontal<0.28 or facing<threshold or not aimed) then
         s.alignedAt = nil
         if horizontal<0.28 then
@@ -691,7 +805,7 @@ local function useNearby(bot,soldier,tf,now,dt,item,d)
     -- Direction can change while the soldier decelerates or the drop rolls.
     -- Compare with the start of this interval, since a ray computed from
     -- the current aim command alone cannot establish stability over time.
-    if item.loose and not s.sent then
+    if (item.loose or container) and not s.sent then
         local ray=vector.normalize(aim-feet-vector.create(0,eyeHeight,0))
         if not s.alignedAt or not s.alignedRay or vector.dot(ray,s.alignedRay)<PICKUP_AIM_COS then
             if s.alignedAt then Resources.Metrics().settleResets+=1 end
@@ -712,12 +826,12 @@ local function useNearby(bot,soldier,tf,now,dt,item,d)
             bot.action.interact = false
             return "owned","Firestorm release interaction"
         end
-        if item.loose then
+        if item.loose or container then
             if not Resources.Refresh(item,now,true) then
                 release(s,now)
                 return "owned","Firestorm release missing loot"
             end
-            if vector.magnitude(item.at-p)>0.01 then
+            if vector.magnitude(item.at-p)>0.01 or vector.magnitude(lootAimPoint(item.at,item)-aim)>0.01 then
                 Resources.Metrics().movedBeforeUse+=1
                 s.alignedAt,s.reachAt=nil,nil
                 return "owned","Firestorm track rolling loot"
@@ -728,7 +842,23 @@ local function useNearby(bot,soldier,tf,now,dt,item,d)
             s.usingAt,s.alignedAt = nil,nil
             return "owned","Firestorm loot blocked"
         end
-        startUse(s,item,now)
+        if item.kind=="weapon" or item.kind=="sidearm" then
+            local inv=s.inv
+            if inv.firearms>0 and (inv.freeGun==nil or (s.firstGunId and s.firstGunId==item.identity)) then
+                release(s,now)
+                return "owned","Firestorm keep equipped guns"
+            end
+            if inv.freeGun~=nil and inv.current~=inv.freeGun then
+                if not s.selectEmptyAt then
+                    s.selectEmptyAt=now
+                    bot.action.selectWeapon=inv.freeGun+1
+                    Resources.Metrics().secondSelect+=1
+                    inv.nextRead=now+0.12
+                end
+                if now-s.selectEmptyAt<0.30 then return "owned","Firestorm select empty slot" end
+            end
+        end
+        startUse(s,item,now,soldier)
         if item.loose then s.pending.aim,s.pending.feet=aim,feet end
     end
     if s.pending and now<s.holdUntil then
@@ -738,6 +868,10 @@ local function useNearby(bot,soldier,tf,now,dt,item,d)
             -- Never re-press on the spot after losing the aim lock.
             s.pending.interrupted=true
             s.holdUntil = now
+            if container and s.drop then
+                s.drop.ready=now
+                Resources.Metrics().boxInterrupted+=1
+            end
         end
     elseif s.sent then
         bot.action.interact = false
@@ -764,13 +898,24 @@ local function takeDrop(bot,feet,now)
     end
     local item = Resources.Nearby(s,feet,now,score,Round.CanRoam,Water,drop)
     if not item then
-        if now>=drop.ready+1 then
-            -- Continue searching while the shared iterator catches up.
-            if s.item==drop.box then release(s,now,25) end
+        if now>=drop.ready+1.5 then
+            local retry=s.item==drop.box and not s.retryApproach and not drop.fresh
+                and drop.box.scan.kind~="ServerLootPoint" and Resources.Refresh(drop.box,now,true)
+            if not drop.fresh and not drop.missed then
+                drop.missed=true
+                Resources.Metrics().boxNoDrop+=1
+            end
             if s.pending and s.pending.item==drop.box then s.pending=nil end
+            if retry then
+                -- Keep watching for delayed loot during the change of side.
+                drop.retrying=true
+            elseif s.item==drop.box and not drop.retrying then
+                release(s,now,45)
+            end
         end
         return false
     end
+    drop.fresh=true
     if s.item then release(s,now,25) end
     s.drop,s.pending = nil,nil
     s.item,s.itemAt,s.stallAt,s.resetNavigation = item,now,now,true
@@ -799,6 +944,51 @@ local function preferLoose(bot,feet,now)
     end
 end
 
+-- A path to the model centre often stops behind its own lid or a shelf.
+-- Probe at most one alternative per shared navigation turn. Require both
+-- a clear walk on this floor and a clear view from the new position.
+local function changeSide(bot,tf,p,now,dt,retry)
+    local s,feet=bot.dakar,tf.trans
+    local goal=s.sideGoal
+    if goal and (flat(feet,goal)<0.38 or now>=s.sideUntil or not Round.CanRoam(feet,goal,now)) then
+        s.sideGoal,s.reachAt,s.alignedAt,s.approachAt=nil,nil,nil,nil
+        if flat(feet,goal)<0.38 then
+            s.sideDone=true
+            return false
+        end
+        goal=nil
+    end
+    if not goal then
+        local n=(s.sideTries or 0)+1
+        if n>3 or now<(s.sideAt or 0) or not Round.LocalSlot(s,now) then return false end
+        s.sideTries,s.sideAt=n,now+0.35
+        if not NavMesh:IsAvailable() then return false end
+        local dir=s.item.front
+        if not dir or n>1 or vector.magnitude(dir)<0.5 then
+            local sign=bot.player.id%2==0 and 1 or -1
+            local angle=math.atan2(feet.z-p.z,feet.x-p.x)+(n==2 and -1 or 1)*sign*(n==3 and 1.45 or 0.85)
+            dir=vector.create(math.cos(angle),0,math.sin(angle))
+        end
+        local stand=p+vector.normalize(dir)*math.min(1.2,pickupDistance(s.item,retry))
+        goal=NavMesh:Snap(vector.create(stand.x,feet.y,stand.z))
+        if not goal or flat(goal,stand)>0.55 or flat(goal,feet)<0.50 or math.abs(goal.y-feet.y)>0.65
+            or not canGo(bot,feet,goal,now) then return false end
+        local up=vector.create(0,1,0)
+        local eye=goal+up*(s.eyeHeight or 1.6)
+        local ray=lootAimPoint(p,s.item)-eye
+        if vector.magnitude(ray)<0.55 or Perception.IsSightBlocked(feet+up,goal+up)
+            or Perception.IsSightBlocked(eye,eye+ray-vector.normalize(ray)*0.55) then return false end
+        s.sideGoal,s.sideUntil,s.alignedAt,s.usingAt=goal,now+2.2,nil,nil
+        Resources.Metrics().sideSteps+=1
+    end
+    local dx,dz=goal.x-feet.x,goal.z-feet.z
+    Steering.Face(bot,tf,dx,dz,dt)
+    bot.move.forward,bot.move.strafe,bot.move.sprint=0,0,false
+    if tf.forward and tf.forward.x*dx+tf.forward.z*dz>0.8*flat(goal,feet) then bot.move.forward=0.48 end
+    s.precise=true
+    return true
+end
+
 local function pickup(bot,soldier,tf,now,dt)
     local s,feet = bot.dakar,tf.trans
     if takeDrop(bot,feet,now) then return "owned","Firestorm release crate" end
@@ -812,24 +1002,30 @@ local function pickup(bot,soldier,tf,now,dt)
     end
     local item = s.item
     if not item then return end
-    if item.owner~=s or not Resources.Refresh(item,now) or now-s.itemAt>math.max(16,(item.hold or 0)+12)
+    if item.owner~=s or not Resources.Refresh(item,now) or (not s.pending and now-s.itemAt>math.max(16,(item.hold or 0)+12))
         or not Round.CanRoam(feet,item.at,now) then
         release(s,now,8)
         return
     end
-    local p = item.at
+    local p = item.aimAt or item.at
     item.reserved = now+2
     local d = flat(feet,p)
     local dy = p.y-feet.y
     if s.sent and not s.pending then
-        local retryable = item.kind=="weapon" or item.kind=="sidearm" or item.kind=="ammo"
+        local retryable = ((item.kind=="weapon" or item.kind=="sidearm") and s.inv.firearms==0) or item.kind=="ammo"
+            or (item.kind=="container" and s.drop and s.drop.retrying)
             or (item.kind=="unknown" and not s.armed)
         if not retryable or s.retryApproach or d>2.5 then
             release(s,now,25)
             return
         end
         s.sent,s.usingAt,s.pending,s.alignedAt,s.nearDeadline = nil,nil,nil,nil,nil
-        s.backOut,s.stallAt = now+1.7,now
+        s.backOut,s.stallAt,s.alignedRay = now+1.7,now,nil
+        s.sideGoal,s.sideTries,s.sideAt,s.sideDone=nil,nil,nil,nil
+        if item.kind=="container" then
+            s.backOut,s.retryApproach,s.itemAt,s.reachAt=nil,true,now,nil
+            Resources.Metrics().retries+=1
+        end
     end
     if s.backOut then
         if d<1.95 and now<s.backOut then
@@ -873,6 +1069,18 @@ local function pickup(bot,soldier,tf,now,dt)
         obstructed(s,feet,p,now)
         if s.obstructed then s.entry = nil end
         if d>=2.15 and not s.obstructed and canGo(bot,feet,feet,now) then s.entry=feet end
+    end
+    if not s.sent and close and (s.sideGoal or s.obstructed or (item.kind=="container" and s.retryApproach and not s.sideDone)) then
+        if changeSide(bot,tf,p,now,dt,s.retryApproach) then return "owned","Firestorm change loot angle" end
+        if s.sideDone and not s.reachAt then obstructed(s,feet,p,now) end
+        if item.kind=="container" and s.retryApproach and not s.sideDone then
+            if (s.sideTries or 0)>=3 then
+                release(s,now,25)
+                return "owned","Firestorm no safe crate approach"
+            end
+            s.precise=true
+            return "owned","Firestorm check crate approach"
+        end
     end
     if close and not s.obstructed then
         s.door,s.doorInfo,s.doorAt=nil,nil,nil
@@ -1054,6 +1262,10 @@ function Field.Decide(bot,soldier,tf,alive,target,now,dt,owner)
     -- capture state reports completion. Hold the bot in the zone while calm
     -- and healthy, while combat and critical retreat still take precedence.
     local commitment = s.captureStrength or 0.35
+    if s.item and s.sent and s.pending and not weak and not hurt and (not s.armed or distance>35) then
+        local mode,p,sprint=pickup(bot,soldier,tf,now,dt)
+        if mode then return mode,p,sprint end
+    end
     if s.captureHold and (not target or distance>24-commitment*12)
         and (not hurt or (commitment>=0.75 and s.inv.health>=0.65)) and s.inv.health>=0.3 then
         bot.move.forward,bot.move.strafe,bot.move.sprint = 0,0,false
@@ -1131,6 +1343,10 @@ function Field.Progress(bot,feet,now,mode,branch)
     local s,a,m = bot.dakar,bot.action,bot.move
     if s.item and not s.precise then
         s.alignedAt,s.usingAt = nil,nil
+        if s.pending and s.pending.item.kind=="container" and not s.pending.interrupted and now<s.holdUntil then
+            Resources.Metrics().boxInterrupted+=1
+            s.pending.interrupted=true
+        end
         if s.sent or s.backOut then release(s,now,8) end
     end
     s.branch, s.walking = branch, math.abs(m.forward)+math.abs(m.strafe)>0.1

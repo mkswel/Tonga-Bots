@@ -79,6 +79,14 @@ local function nativeState(source)
     return PlayerManager:ReadFirestormLoot(source)
 end
 
+-- A live entity can outlast its payload. Keep this diagnostic independent
+-- from the stricter identity/removal proof in GroundState.
+function Resources.PayloadState(proof)
+    if metrics.readMissing or Resources.GroundState(proof)~="present" then return end
+    local ok,status=pcall(nativeState,proof.source)
+    if ok then return status end
+end
+
 -- Only check selected targets, never every entity in the map scan. A disabled
 -- model or an empty weapon entry rules out another use, but neither proves
 -- that this bot received the item.
@@ -170,6 +178,17 @@ local function inputActionMatches(action)
     return text:find("interact",1,true) ~= nil or text:find("pickup",1,true) ~= nil
 end
 
+-- Some prefabs expose neither a SID nor the same object wrapper as the
+-- blueprint iterator. Limit recognition to the two stock crate profiles.
+local function stockCrate(data)
+    local constraints=interactionConstraints(data)
+    if not constraints or value(data,"DisableOnInteraction")~=true then return false end
+    local facing=value(constraints,"FacingInteractorAngle")
+    return inputActionMatches(value(constraints,"InputAction"))
+        and value(constraints,"UseWithinRadius")==2 and value(constraints,"UseWithinAngle")==75
+        and (facing==30 or facing==60)
+end
+
 local function readLoot(entity)
     local raw = entity.data
     if not raw then return "unknown" end
@@ -258,7 +277,9 @@ local function readLoot(entity)
     if not kind then
         local symbol = string.lower(tostring(lootType or "")):match("lootpickuptype[_%.]([%a_]+)")
         if symbol then symbol = symbol:gsub("[^a-z]", "") end
-        if symbol == "armorvest" then kind = "vest" end
+        if symbol == "armorvest" then kind = "vest"
+        elseif symbol=="armorplate" or symbol=="armourplate" then kind="armor"
+        elseif symbol=="healingitem" or symbol=="medical" then kind="health" end
         for _,name in pairs(types) do if name==symbol then kind=name end end
     end
     if not kind then
@@ -369,6 +390,7 @@ local function detail(at, kind, scan, now, hold, metadata, entity)
     item.hold = type(hold)=="number" and hold>0 and math.min(hold,30) or nil
     if metadata then
         item.aimAt=metadata.aimAt
+        item.front=metadata.front
         item.automatic=metadata.automatic
         item.visualAsset=metadata.visualAsset
         item.weaponAsset=metadata.weaponAsset
@@ -441,6 +463,24 @@ function Resources.Refresh(item,now,beforeUse)
     return false
 end
 
+-- BFV shares some weapon classes across different ammo pools. Prefer the
+-- actual shared pool, then the class. Missing data never excludes a stack.
+function Resources.AmmoFit(inv,item)
+    if not inv or not item or item.kind~="ammo" then return 0 end
+    local best=0
+    for slot=0,1 do
+        local kind=inv.ammoPools and inv.ammoPools[slot]
+        local class=inv.classes and inv.classes[slot]
+        if kind~=nil and type(kind)==type(item.ammoType) then
+            if kind==item.ammoType then return 2 end
+            if best==0 then best=-2 end
+        elseif class~=nil and type(class)==type(item.weaponClassForAmmo) then
+            best=math.max(best==0 and -1 or best,class==item.weaponClassForAmmo and 1 or -1)
+        end
+    end
+    return best
+end
+
 function Resources.Nearby(s, feet, now, scoreItem, allowed, water, box)
     local cx,cz = math.floor(feet.x/CELL),math.floor(feet.z/CELL)
     local best,score
@@ -451,12 +491,16 @@ function Resources.Nearby(s, feet, now, scoreItem, allowed, water, box)
             for _,item in pairs(row) do
                 if not Resources.Available(item,now)
                     or (item.reserved and item.reserved > now and item.owner ~= s) then continue end
-                if box and (not item.loose or item.born<box.started or vector.magnitude(item.at-box.at)>8
+                if box and (not item.loose or item.born<=box.started or vector.magnitude(item.at-box.at)>8
                     or math.abs(item.at.y-box.at.y)>2) then continue end
-                local delta = item.at-feet
+                local delta = (item.aimAt or item.at)-feet
                 local d = delta.x^2+delta.z^2+delta.y^2*3
                 if d > CELL^2 or math.abs(delta.y)>7 then continue end
-                local cost = scoreItem(s,item.kind,now)
+                local cost = scoreItem(s,item.kind,now,item,box,feet)
+                if cost then
+                    if item.kind=="ammo" then cost-=Resources.AmmoFit(s.inv,item)*1100 end
+                    if item.scan.kind=="ServerLootPoint" then cost+=1100 end
+                end
                 if cost and (not score or d+cost < score) and allowed(feet,item.at,now)
                     and not isDeep(item,now,water) and Resources.Refresh(item,now) then
                     best,score = item,d+cost
@@ -506,20 +550,29 @@ function Resources.Disable(item, now, radius)
     end
 end
 
-function Resources.ContainerOpened(item,started,now)
-    if not item.disabledAt or item.disabledAt<started then return false end
-    -- A completed hold alone proves nothing. Require the interaction to
-    -- disappear/disable and newly observed loose loot beside it.
-    local cx,cz = math.floor(item.at.x/CELL),math.floor(item.at.z/CELL)
+function Resources.FreshDrop(item,started,now)
+    local at=item.aimAt or item.at
+    local cx,cz = math.floor(at.x/CELL),math.floor(at.z/CELL)
     for x=cx-1,cx+1 do
         for z=cz-1,cz+1 do
             for _,other in pairs(cells[cellKey(x,z)] or {}) do
                 if other.loose and other.born>started and Resources.Available(other,now)
-                    and math.abs(other.at.y-item.at.y)<=2 and vector.magnitude(other.at-item.at)<8 then return true end
+                    and math.abs(other.at.y-at.y)<=2 and vector.magnitude(other.at-at)<=8 then return true end
             end
         end
     end
     return false
+end
+
+function Resources.ContainerOpened(item,started,now,fresh)
+    -- A reservation, cooldown, expired TTL or a finished hold is insufficient.
+    -- Also check a released prompt while the iterator catches up.
+    local disabled=item.disabledAt and item.disabledAt>=started
+    local source=item.source
+    if not disabled and source and tostring(value(source,"uniqueId"))==item.identity then
+        disabled=value(source,"isValid")==false or not entityEnabled(source)
+    end
+    return disabled and (fresh or Resources.FreshDrop(item,started,now))
 end
 
 local function special(value)
@@ -549,7 +602,7 @@ local function interaction(entity,now)
     local data = it.data
     if data and data:Is("GameInteractionEntityData") then
         local gameData = GameInteractionEntityData(data)
-        if special(gameData.FriendlyTextSid) or special(gameData.EnemyTextSid) then
+        if special(gameData.FriendlyTextSid) or special(gameData.EnemyTextSid) or stockCrate(gameData) then
             return it.transform, 3, "container"
         end
         local kind = pickupHint(gameData.FriendlyTextSid) or pickupHint(gameData.EnemyTextSid)
@@ -581,7 +634,7 @@ local function dakar(entity,now)
         for _,entry in ipairs(knownInteractions) do
             if data==entry then return entity.transform,3,"container" end
         end
-        if special(info.InteractionStringId) then return entity.transform,3,"container" end
+        if special(info.InteractionStringId) or stockCrate(info) then return entity.transform,3,"container" end
         local kind = pickupHint(info.InteractionStringId)
         if kind then return entity.transform,1,kind end
     end
@@ -611,6 +664,13 @@ local function lootPoint(entity,now)
     end
 end
 
+local function positive(...)
+    for i=1,select("#",...) do
+        local n=select(i,...)
+        if type(n)=="number" and n>0 then return n end
+    end
+end
+
 local function interactionMetadata(entity,at,kind)
     local data = entity.data
     if data and DakarInteractionEntityData and data:Is("DakarInteractionEntityData") then
@@ -622,15 +682,18 @@ local function interactionMetadata(entity,at,kind)
     end
     local wrapper = value(entity,"interactionData")
     local metadata = {aimAt=at}
-    local constraints = value(data,"InteractionUsageConstraints")
-    local hold = value(data,"HoldInteractionTime") or value(data,"HoldToInteractTime")
-        or value(data,"CompletionTime")
-    metadata.distanceToInteract = value(constraints,"UseWithinRadius") or value(data,"UseWithin")
-        or value(data,"UseWithinRadius")
-        or value(entity,"useRadius") or value(wrapper,"DistanceToInteract")
-    metadata.maxLookAtAngle = value(constraints,"UseWithinAngle") or value(data,"UseMaxFacingAngle")
-        or value(data,"UseWithinAngle")
-        or value(wrapper,"MaxLookAtAngle")
+    local constraints = interactionConstraints(data) or interactionConstraints(wrapper)
+    local hold = positive(value(data,"HoldInteractionTime"),value(data,"HoldToInteractTime"),
+        value(data,"CompletionTime"),value(data,"InteractionDuration"),value(wrapper,"InteractionDuration"))
+    metadata.distanceToInteract = positive(value(constraints,"UseWithinRadius"),value(data,"UseWithin"),
+        value(data,"UseWithinRadius"),value(entity,"useRadius"),value(wrapper,"DistanceToInteract"))
+    metadata.maxLookAtAngle = positive(value(constraints,"UseWithinAngle"),value(data,"UseMaxFacingAngle"),
+        value(data,"UseWithinAngle"),value(wrapper,"MaxLookAtAngle"))
+    local facing=value(constraints,"FacingInteractorAngle")
+    if kind=="container" and type(facing)=="number" and facing>0 and facing<90 then
+        local forward=entity.transform and entity.transform.forward
+        if forward then metadata.front=vector.create(-forward.x,0,-forward.z) end
+    end
     local localPoint = value(data,"UsePointLocal") or value(wrapper,"UsePointLocal")
     if localPoint and type(localPoint.x)=="number" and type(localPoint.y)=="number" and type(localPoint.z)=="number"
         and entity.transform and entity.transform.right and entity.transform.up and entity.transform.forward then
@@ -649,6 +712,11 @@ function Resources.Reset()
     pointWriteAt,burstUntil,nextBurst = 0,0,0
     knownInteractions,nextBlueprintRead = {},0
     metrics = {details=0,unknown=0,attempts=0,confirmed=0,doors=0,heal=0,plate=0,recover=0,
+        boxAnchors=0,boxPrompts=0,boxRetries=0,boxInterrupted=0,boxNoDrop=0,sideSteps=0,
+        ammoMatched=0,ammoUnknown=0,ammoOther=0,ammoNoChange=0,gunRetry=0,gunRetryGains=0,
+        gunLiveAfterGain=0,gunSpentAfterGain=0,gunUnknownAfterGain=0,
+        secondTries=0,secondSubmitted=0,secondGains=0,secondSwaps=0,secondSelect=0,
+        gear={},
         gunReads=0,ammoReads=0,suppressed=0,hints=0,unplaced=0,gunTries=0,ammoTries=0,
         containerTries=0,containerGains=0,presses=0,retries=0,timeouts=0,gunGains=0,ammoGains=0,blocked=0,unavailable=0,
         selected=0,aimChecks=0,aimPasses=0,inputReady=0,interactionEntities=0,
@@ -663,6 +731,9 @@ function Resources.Reset()
         nativeErrors=0,aimError=0,aimMissing=0,aimInvalid=0,crouchRequested=0,crouchMiss=0,
         visualAssets=0,weaponAssets=0,ammoClasses=0,ammoTypes=0,interactionDistances=0,
         interactionAngles=0,interactionDurations=0}
+    for _,kind in ipairs({"health","armor","vest","backpack","gadget","throwable"}) do
+        metrics.gear[kind]={tries=0,submitted=0,gains=0,gone=0,unreadable=0}
+    end
     sites, cursor, nextRead, count, errors = {}, 0, 0, 0, 0
     needs={gun={limit=32,keys={},cursor=0},ammo={limit=16,keys={},cursor=0}}
     generalLimit=MAX_SITES-needs.gun.limit-needs.ammo.limit
@@ -962,6 +1033,12 @@ function Resources.Need(s)
     return s.inv.firearms>0 and "ammo" or "gun"
 end
 
+function Resources.WantsSite(s,site)
+    if not s.inv or not site.need or Resources.Need(s)==site.need then return true end
+    return site.need=="gun" and s.armed and s.inv.freeGun~=nil
+        and (not s.firstGunId or s.firstGunId~=site.anchor.identity)
+end
+
 function Resources.Priority(s,site)
     if site.need and Resources.Need(s)==site.need then return 4 end
     return site.rank
@@ -975,7 +1052,7 @@ function Resources.Pick(s, feet, now, allowed, water)
     for _, site in pairs(sites) do
         local d = distance2(feet,site.at)
         if not Resources.Valid(site,now) or (recent[site.key] or 0) > now or (d < 14^2 and not site.capture)
-            or (site.need and s.inv and (site.need~=Resources.Need(s)
+            or (site.need and s.inv and (not Resources.WantsSite(s,site)
                 or (site.anchor.reserved and site.anchor.reserved>now and site.anchor.owner~=s)))
             or (site.capture and (site.controlled or not site.enabled or site.locked or site.captureEnabled == false))
             or d > (site.rank == 3 and 650^2 or 350^2) or not allowed(feet,site.at,now)
@@ -983,6 +1060,7 @@ function Resources.Pick(s, feet, now, allowed, water)
         -- Prefer special sites, then share a squad destination. Spread other
         -- squads across resources when there is more than one nearby.
         local cost = d - Resources.Priority(s,site)*1000000
+        if site.need=="ammo" then cost-=Resources.AmmoFit(s.inv,site.anchor)*130000 end
         if site.claimUntil and site.claimUntil > now then
             if site.need then cost += 160000
             else cost += site.owner == plan and -450000 or 160000 end
