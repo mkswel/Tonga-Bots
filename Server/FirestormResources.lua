@@ -13,6 +13,11 @@ local function optional(data,key)
 end
 
 local INTERACTION_KEYS = {"interactionData","InteractionData","interaction"}
+local INTERACTION_FIELDS = {
+    {"distanceToInteract","DistanceToInteract"},
+    {"maxLookAtAngle","MaxLookAtAngle"},
+    {"interactionDuration","InteractionDuration"},
+}
 
 local function findInteraction(source)
     for _,key in ipairs(INTERACTION_KEYS) do
@@ -23,7 +28,6 @@ end
 
 local function lootInteraction(entity,raw,data)
     local interaction
-    local wrap=LootItemInteractionData or InteractionData
     interaction=findInteraction(entity)
     if not interaction then interaction=findInteraction(raw) end
     if not interaction then interaction=findInteraction(data) end
@@ -42,11 +46,18 @@ local function lootInteraction(entity,raw,data)
         end
     end
 
-    if interaction and wrap then
-        local ok,value=pcall(wrap,interaction)
-        if ok and value then interaction=value end
+    if not interaction then return nil,nil end
+
+    local lootData,baseData=interaction,interaction
+    if LootItemInteractionData then
+        local ok,value=pcall(LootItemInteractionData,interaction)
+        if ok and value then lootData=value end
     end
-    return interaction
+    if InteractionData then
+        local ok,value=pcall(InteractionData,interaction)
+        if ok and value then baseData=value end
+    end
+    return lootData,baseData
 end
 
 local function readLoot(entity)
@@ -73,15 +84,15 @@ local function readLoot(entity)
     if metaOk and value~=nil then metadata.ammoType=value end
     metaOk,value = pcall(optional,data,"AmmoPickupAmount")
     if metaOk and type(value)=="number" then metadata.ammoAmount=value end
-    local interaction=lootInteraction(entity,raw,data)
-    local interactionFields={
-        {"distanceToInteract","DistanceToInteract"},
-        {"maxLookAtAngle","MaxLookAtAngle"},
-        {"interactionDuration","InteractionDuration"},
-    }
-    for _,field in ipairs(interactionFields) do
-        local fieldOk,fieldValue=pcall(optional,interaction,field[2])
-        if (not fieldOk or fieldValue==nil) and interaction~=data then
+    local interaction,baseInteraction=lootInteraction(entity,raw,data)
+    for _,field in ipairs(INTERACTION_FIELDS) do
+        local preferred=field[1]=="interactionDuration" and interaction or baseInteraction
+        local alternate=preferred==interaction and baseInteraction or interaction
+        local fieldOk,fieldValue=pcall(optional,preferred,field[2])
+        if (not fieldOk or fieldValue==nil) and alternate~=preferred then
+            fieldOk,fieldValue=pcall(optional,alternate,field[2])
+        end
+        if (not fieldOk or fieldValue==nil) and data~=preferred and data~=alternate then
             fieldOk,fieldValue=pcall(optional,data,field[2])
         end
         if fieldOk and type(fieldValue)=="number" then metadata[field[1]]=fieldValue end

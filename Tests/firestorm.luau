@@ -15,7 +15,10 @@ end }
 local env = setmetatable({ PlayerManager=pm, Game={IsOutsideCombatArea=no}, NavMesh=nav,
     RaycastManager=world, RayCastFlags=setmetatable({}, {__index=function() return 0 end}) }, {__index=getfenv()})
 env.SoldierWeaponUnlockAsset=function(value) return value end
-env.LootItemInteractionData=function(value) return value end
+env.LootItemInteractionData=function(value) return {InteractionDuration=value.InteractionDuration} end
+env.InteractionData=function(value)
+    return {DistanceToInteract=value.DistanceToInteract,MaxLookAtAngle=value.MaxLookAtAngle}
+end
 local interactionEntityReads=0
 local function runtimeInteractionEntity(entity)
     interactionEntityReads+=1
