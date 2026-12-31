@@ -1115,6 +1115,15 @@ function Round.Report(now, bots, elapsed)
         local ok,dakar,standard,unknown=pcall(bodyCounts)
         log(string.format("Firestorm focus: gunLoose=%d gunBlank=%d gunMelee=%d settleResets=%d movedBeforeUse=%d aimNoHand=%d aimUnavailable=%d",
             m.gunLoose,m.gunBlank,m.gunMelee,m.settleResets,m.movedBeforeUse,m.aimNoHand,m.aimUnavailable))
+        log(string.format("Firestorm native loot: inspected=%d spent=%d submitted=%d gunSubmitted=%d skipped=%d legacy=%d mismatch=%d phaseDenied=%d actorDenied=%d itemGone=%d tooFar=%d occluded=%d unsupportedLoot=%d nativeErrors=%d",
+            m.inspected,m.spent,m.submitted,m.gunSubmitted,m.nativeSkipped,m.legacy,m.mismatch,
+            m.phaseDenied,m.actorDenied,m.itemGone,m.tooFar,m.occluded,m.unsupportedLoot,m.nativeErrors))
+        log(string.format("Firestorm alignment: aimError=%d aimMissing=%d aimInvalid=%d crouchRequested=%d crouchMiss=%d",
+            m.aimError,m.aimMissing,m.aimInvalid,m.crouchRequested,m.crouchMiss))
+        if m.nativeSkipped>0 then
+            log(string.format("Firestorm skipped: lostAim=%d notOnFoot=%d inventoryChanged=%d lostItem=%d shifted=%d blockedAgain=%d",
+                m.lostAim,m.notOnFoot,m.inventoryChanged,m.lostItem,m.shifted,m.blockedAgain))
+        end
         log(string.format("Firestorm body: explicit=%d team=%d spawner=%d dakarBodies=%d standardBodies=%d unknownBodies=%d aimRead=%d aimInCone=%d aimCentered=%d preselected=%d crouchUses=%d",
             explicitBody,teamBody,dakarKits-explicitBody-teamBody,ok and dakar or -1,ok and standard or -1,
             ok and unknown or -1,m.aimRead,m.aimInCone,m.aimCentered,preselected,m.crouchUses))

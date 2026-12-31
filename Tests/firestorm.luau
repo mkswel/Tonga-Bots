@@ -1094,7 +1094,7 @@ do
     do
         local wc=soldier.weaponsComponent
         soldier.ApplyCustomization=function() error("no fallback weapons during a pickup") end
-        local function request(movement)
+        local function request(movement,prepareRelease)
             table.clear(parts)
             wc.currentWeaponSlot,wc.currentWeapon=7,part("Melee",1)
             wc.currentWeapon.GetShootSpace=function()
@@ -1143,6 +1143,7 @@ do
             assert(down and m.presses==1 and m.taps==1 and m.gunNoSlots==1)
             step(2.2)
             assert(m.aimRead==1 and m.aimInCone==1 and m.aimCentered==1)
+            if prepareRelease then prepareRelease(s.pending.item) end
             step(2.4)
             assert(not down and m.presses==1 and m.confirmed==0 and not next(parts))
             return s.pending.item
@@ -1175,6 +1176,78 @@ do
         assert(math.abs(actor.steer.viewPitch-math.atan2(-1,1.1))<0.001)
         soldier.pose,tf.trans=0,vector.create(102,0,0)
         print("PASS one closer crouched retry with updated eye height")
+        do
+            request()
+            step(2.6)
+            assert(m.legacy==1 and m.submitted==0 and not s.armed)
+            print("PASS input-only host never reports a server transfer")
+            local calls=0
+            pm.ReadFirestormLoot=function(_,source)
+                assert(source==loose[1])
+                return source.nativeState or 1
+            end
+            pm.TryFirestormPickup=function(_,actorBody,source)
+                assert(actorBody==soldier and source==loose[1] and source.isValid)
+                assert(s.pending.pressed and s.pending.item.owner==s and not actor.action.interact)
+                calls+=1
+                return 1
+            end
+            local item=request()
+            step(2.6)
+            assert(m.submitted==1 and m.gunSubmitted==1 and m.gunGains==0 and m.confirmed==0 and calls==1)
+            assert(not index.Nearby({},tf.trans,2.6,function() return 0 end,yes),"second bot saw reserved gun")
+            loose[1].isValid=false
+            step(2.9)
+            assert(s.pending and not s.item and not s.armed)
+            parts[1]={data=typed("SoldierWeaponData",{WeaponClass=17}),primaryAmmo=0,secondaryAmmo=0}
+            step(3.5)
+            assert(m.gunPaired==1 and m.gunGains==1 and item.consumed and not s.armed and s.inv.firearms==1)
+            assert(index.Need(s)=="ammo" and not s.pending and not s.item and calls==1)
+            print("PASS exact server item, one dispatch, reservation, late empty weapon, removal and ammo priority")
+            request()
+            step(2.6)
+            assert(calls==2 and s.pending.submitted)
+            field.Cancel(actor,2.61)
+            assert(not s.pending and not s.item and s.receipt and not s.pickupHeld)
+            loose[1].isValid=false
+            parts[1]=part("Rifle",12)
+            field.Prepare(actor,soldier,2.9)
+            assert(m.gunPaired==1 and s.armed and calls==2 and not s.receipt and not s.pending)
+            print("PASS urgent movement releases the target and only collects the outstanding receipt")
+            calls=0
+            request(nil,function() loose[1].isValid=false end)
+            step(2.7)
+            assert(calls==0 and m.submitted==0 and not s.item and not s.armed)
+            request(nil,function() loose[1].nativeState=-8 end)
+            step(2.7)
+            assert(calls==0 and m.spent>0 and not s.item and not s.armed)
+            request(nil,function(item) item.owner={} end)
+            step(2.7)
+            assert(calls==0 and not s.item)
+            print("PASS intervening human pickup, empty model and ownership change cancel pending native use")
+            request(nil,function() tf.trans=vector.create(102.15,0,0) end)
+            step(2.7)
+            assert(m.shifted==1 and calls==0)
+            tf.trans=vector.create(102,0,0)
+            request(nil,function() actor.player.inVehicle=true end)
+            step(2.7)
+            assert(m.notOnFoot==1 and calls==0)
+            actor.player.inVehicle=false
+            request(nil,function() wc.weapons=nil end)
+            step(2.7)
+            assert(m.inventoryChanged==1 and calls==0)
+            wc.weapons=parts
+            print("PASS movement after press, entering a vehicle and unreadable inventory prevent dispatch")
+            for code,key in pairs({[-1]="mismatch",[-2]="phaseDenied",[-3]="actorDenied",[-4]="itemGone",
+                [-5]="tooFar",[-6]="occluded",[-7]="unsupportedLoot",[-8]="spent",[0]="nativeErrors"}) do
+                pm.TryFirestormPickup=function() return code end
+                request()
+                step(2.6)
+                assert(m[key]==1 and m.gunGains==0 and m.submitted==0 and not next(parts))
+            end
+            print("PASS distinguish native server refusal reasons without inventing equipment")
+            pm.ReadFirestormLoot,pm.TryFirestormPickup=nil,nil
+        end
         local prompt=request()
         prompt.loose=false
         loose[1].isValid=false

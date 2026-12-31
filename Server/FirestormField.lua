@@ -125,11 +125,12 @@ end
 -- must never cancel an otherwise valid attempt.
 local function readDirection(weapon,feet,eyeHeight,aim)
     local origin,dir=weapon:GetShootSpace()
-    if not origin or not dir or not aim or not feet then return end
+    if not origin or not dir then return nil,"aimMissing" end
+    if not aim or not feet then return nil,"aimInvalid" end
     local eye=feet+vector.create(0,eyeHeight,0)
     local to=aim-eye
     local length=vector.magnitude(dir)*vector.magnitude(to)
-    if length<0.01 or vector.magnitude(origin-eye)>1.5 then return end
+    if not (length>=0.01 and vector.magnitude(origin-eye)<=1.5) then return nil,"aimInvalid" end
     return vector.dot(dir,to)/length
 end
 
@@ -254,7 +255,7 @@ local function inspect(bot, list, now, hand)
                 -- The first timeout is followed by the built-in step-back
                 -- retry. Blocking it here would cancel that retry before it
                 -- can move. Only the second unanswered hold is suppressed.
-                if attempt.retry then attempt.item.blocked = now+60 end
+                if attempt.retry and attempt.item.owner==s then attempt.item.blocked = now+60 end
             end
             s.pending = nil
         end
@@ -348,6 +349,11 @@ end
 
 function Field.Prepare(bot,soldier,now)
     local s = bot.dakar
+    if s.receipt then
+        -- An urgent order can release movement before the server publishes
+        -- the new inventory. This record has no input or dispatch left.
+        s.pending,s.receipt=s.receipt,nil
+    end
     s.precise,s.pickupHeld = false,false
     if not s.inv then
         s.inv,s.cool = {nextRead=0,data={},checked={},bullet={}},{}
@@ -373,13 +379,15 @@ function Field.Prepare(bot,soldier,now)
             if not hand then
                 m.aimNoHand+=1
             else
-                local ok,cosine=pcall(readDirection,hand,pending.feet,s.eyeHeight,pending.aim)
+                local ok,cosine,reason=pcall(readDirection,hand,pending.feet,s.eyeHeight,pending.aim)
                 if ok and type(cosine)=="number" then
                     m.aimRead+=1
                     if cosine>=math.cos(math.rad(20)) then m.aimInCone+=1 end
                     if cosine>=PICKUP_AIM_COS then m.aimCentered+=1 end
                 else
                     m.aimUnavailable+=1
+                    local key=ok and reason or "aimError"
+                    m[key]+=1
                 end
             end
         end
@@ -398,6 +406,7 @@ function Field.Prepare(bot,soldier,now)
         end
     end
     if now>=inv.nextRead or current~=inv.current or (not wc and s.armed)
+        or (pending and pending.nativeAt and now>=pending.nativeAt)
         or (s.pending and now>=s.pending.untilAt) or
         (s.armed and current==inv.wanted and rounds(wc and wc.currentWeapon)==0) then
         local list = wc and wc.weapons
@@ -456,10 +465,11 @@ local function release(s,now,delay)
     s.windowEntry,s.windowRoute,s.windowCrossed,s.windowFailed = nil,nil,nil,nil
     s.reachAt,s.obstructed,s.alignedAt,s.backOut,s.retryApproach,s.entry = nil,nil,nil,nil,nil,nil
     s.precise,s.nearDeadline,s.holdUntil,s.checkedFeet,s.pickupHeld = nil,nil,nil,nil,nil
-    s.alignedRay=nil
+    s.alignedRay,s.crouchAt=nil,nil
     -- Despawning the object can precede the weapon component update.
     -- Keep only an input actually sent, until its original deadline.
     if s.pending and not s.pending.pressed then s.pending=nil end
+    if s.pending then s.pending.nativeAt=nil end
     if s.inv and (s.pending or s.auto) then
         s.inv.nextRead = math.min(s.inv.nextRead,now+0.12)
     end
@@ -508,6 +518,7 @@ function Field.Pressed(bot)
         local m = Resources.Metrics()
         m.presses += 1
         if pending.retry and pending.item.loose and s.eyeHeight==1.0 then m.crouchUses+=1 end
+        if pending.retry and s.crouchAt and s.eyeHeight~=1.0 then m.crouchMiss+=1 end
         if pending.item.kind=="weapon" or pending.item.kind=="sidearm" then
             if not s.inv.readable then m.gunNoList += 1
             elseif s.inv.mask%4==0 then m.gunNoSlots += 1 end
@@ -540,6 +551,9 @@ local function startUse(s,item,now)
         gadget=inv.gadget,throwable=inv.throwable,started=now,
         retry=s.retryApproach == true,
         untilAt=math.max(now+1.3,s.holdUntil+(item.kind=="container" and 8 or 0.75))}
+    if item.loose and item.source and item.identity and item.kind~="unknown" and item.kind~="container" then
+        s.pending.nativeAt=s.holdUntil+0.10
+    end
     m.attempts += 1
     m.inputReady += 1
     if item.kind=="weapon" or item.kind=="sidearm" then m.gunTries += 1
@@ -574,7 +588,62 @@ local function obstructed(s,feet,p,now)
     return s.obstructed
 end
 
-local function useNearby(bot,tf,now,dt,item,d)
+local nativeFailures={[-1]="mismatch",[-2]="phaseDenied",[-3]="actorDenied",[-4]="itemGone",
+    [-5]="tooFar",[-6]="occluded",[-7]="unsupportedLoot",[-8]="spent"}
+
+local function nativePickup(soldier,source)
+    return PlayerManager:TryFirestormPickup(soldier,source)
+end
+
+-- A server bot has no local loot selection UI. Allow a normal input and
+-- automatic ammo first. After release, submit the exact selected entity at
+-- most once if the last inventory read, owner, ray and body are still valid.
+local function requestNative(bot,soldier,feet,now,aligned)
+    local s,m=bot.dakar,Resources.Metrics()
+    local a=s.pending
+    if not a or not a.nativeAt or now<a.nativeAt then return end
+    a.nativeAt=nil
+    local item=a.item
+    local reason
+    if not a.pressed or a.interrupted or not aligned or not a.aim or not a.feet then
+        reason="lostAim"
+    elseif s.state~="Alive" or bot.player.inVehicle or s.inv.health<=0 then
+        reason="notOnFoot"
+    elseif not s.inv.readable or a.slotChanged or s.inv.firearms~=a.firearms or s.inv.rounds~=a.rounds then
+        reason="inventoryChanged"
+    elseif s.item~=item or item.owner~=s or item.identity~=a.identity or not Resources.Refresh(item,now,true)
+        or Resources.GroundState(a)~="present" then
+        reason="lostItem"
+    elseif vector.magnitude(feet-a.feet)>0.10 or vector.magnitude(lootAimPoint(item.at,item)-a.aim)>0.01 then
+        reason="shifted"
+    elseif obstructed(s,feet,item.at,now) then
+        reason="blockedAgain"
+    end
+    if reason then
+        m.nativeSkipped+=1
+        m[reason]+=1
+        return
+    end
+    if m.readMissing then m.legacy+=1 return end
+    local ok,status=pcall(nativePickup,soldier,a.source)
+    if not ok or type(status)~="number" then
+        m.nativeErrors+=1
+        return
+    end
+    if status~=1 then
+        local key=nativeFailures[status] or "nativeErrors"
+        m[key]+=1
+        if status==-4 or status==-7 or status==-8 then item.blocked=now+5 end
+        return
+    end
+    m.submitted+=1
+    if item.kind=="weapon" or item.kind=="sidearm" then m.gunSubmitted+=1 end
+    a.submitted=true
+    a.untilAt=math.max(a.untilAt,now+1.5)
+    s.inv.nextRead=now+0.08
+end
+
+local function useNearby(bot,soldier,tf,now,dt,item,d)
     local s,p,feet = bot.dakar,item.at,tf.trans
     local container = item.kind=="container"
     s.precise = true
@@ -585,7 +654,13 @@ local function useNearby(bot,tf,now,dt,item,d)
     -- On the closer retry use the normal crouch controller for floor loot.
     -- Wait for the measured pose to settle before sending another edge.
     local lower=s.retryApproach and item.loose and aim.y<=feet.y+0.45
-    if lower then bot.wantCrouch=true end
+    if lower then
+        bot.wantCrouch=true
+        if not s.crouchAt then
+            s.crouchAt=now
+            Resources.Metrics().crouchRequested+=1
+        end
+    end
     local ax,az = aim.x-feet.x,aim.z-feet.z
     local horizontal = math.sqrt(ax*ax+az*az)
     local forward = tf.forward
@@ -629,6 +704,9 @@ local function useNearby(bot,tf,now,dt,item,d)
     end
     s.alignedAt = s.alignedAt or now
     s.usingAt = now
+    if lower and not s.sent and eyeHeight>1.0 and now-s.crouchAt<0.45 then
+        return "owned","Firestorm wait for crouch"
+    end
     if not s.sent and now-s.alignedAt>=(lower and 0.35 or 0.15) then
         if bot.sentLevels and EntryInputActionEnum and bot.sentLevels[EntryInputActionEnum.EIAInteract]==1 then
             bot.action.interact = false
@@ -658,10 +736,12 @@ local function useNearby(bot,tf,now,dt,item,d)
             bot.action.interact,s.pickupHeld = true,true
         else
             -- Never re-press on the spot after losing the aim lock.
+            s.pending.interrupted=true
             s.holdUntil = now
         end
     elseif s.sent then
         bot.action.interact = false
+        requestNative(bot,soldier,feet,now,aimed and facing>=threshold and d<=desired+0.1)
     end
     return "owned","Firestorm pickup"
 end
@@ -719,7 +799,7 @@ local function preferLoose(bot,feet,now)
     end
 end
 
-local function pickup(bot,tf,now,dt)
+local function pickup(bot,soldier,tf,now,dt)
     local s,feet = bot.dakar,tf.trans
     if takeDrop(bot,feet,now) then return "owned","Firestorm release crate" end
     if s.item then preferLoose(bot,feet,now) end
@@ -803,7 +883,7 @@ local function pickup(bot,tf,now,dt)
             end
             s.auto.untilAt = now+0.75
         end
-        return useNearby(bot,tf,now,dt,item,d)
+        return useNearby(bot,soldier,tf,now,dt,item,d)
     end
     s.auto = nil
     s.alignedAt = nil
@@ -992,12 +1072,12 @@ function Field.Decide(bot,soldier,tf,alive,target,now,dt,owner)
         return "navigate",anchor,true
     end
     if mustSearch then
-        local mode,p,sprint = pickup(bot,tf,now,dt)
+        local mode,p,sprint = pickup(bot,soldier,tf,now,dt)
         if mode then return mode,p,sprint end
         return "order"
     end
     if s.inv.health>=0.65 and suppliesLow and not hurt and (not target or distance>35) then
-        local mode,p,sprint = pickup(bot,tf,now,dt)
+        local mode,p,sprint = pickup(bot,soldier,tf,now,dt)
         if mode then return mode,p,sprint end
         return "order"
     end
@@ -1020,7 +1100,7 @@ function Field.Decide(bot,soldier,tf,alive,target,now,dt,owner)
         return nil -- normal calibrated aiming, firing and gadget decisions
     end
     if bot.order.kind=="objective" or bot.order.kind=="roam" then
-        local mode,p,sprint = pickup(bot,tf,now,dt)
+        local mode,p,sprint = pickup(bot,soldier,tf,now,dt)
         if mode then return mode,p,sprint end
     end
     if not s.armed then return "order" end
@@ -1038,7 +1118,9 @@ end
 function Field.Cancel(bot,now)
     local s = bot.dakar
     if s.item then release(s,now) end
+    if s.pending and s.pending.submitted then s.receipt=s.pending end
     s.pending,s.drop,s.auto = nil,nil,nil
+    s.precise,s.pickupHeld=false,false
     s.use,s.hunt,s.follow,s.still,s.idleAt = nil,nil,nil,nil,nil
     s.captureHold,s.captureSiteKey,s.captureStrength,s.captureAt = nil,nil,nil,nil
 end

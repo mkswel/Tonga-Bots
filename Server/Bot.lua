@@ -370,8 +370,10 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     local rotation = formal and Round.Goal(self, transform.trans, Clock.now, Water)
     local rotating = formal and self.dakar.rotating
     if formal then
-        if rotating then Field.Cancel(self,Clock.now)
-        else Field.Prepare(self,soldier,Clock.now) end
+        if not rotating or self.dakar.receipt or self.dakar.gunProof then
+            Field.Prepare(self,soldier,Clock.now)
+        end
+        if rotating then Field.Cancel(self,Clock.now) end
     end
     local goal = rotation
     if not rotating then

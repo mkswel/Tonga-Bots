@@ -97,6 +97,8 @@ Bots take turns checking the ground below them during landing, including on slop
 
 After using a crate, the bot releases the button and checks for new loose items nearby, even if the crate still has a prompt. It approaches a gun to within 1.75 m, checks its body heading and waits for its aim to settle within one degree. It checks the item again before pressing interact. If the inventory stays unchanged, it can step back, approach within 1.25 m and retry once with a longer hold. For floor loot it requests a crouch on that retry and adjusts its aim to the observed pose. Only the game can transfer and remove loot. The plugin never gives a bot a copy of an item.
 
+With the matching Tonga-Pilot runtime, a bot can submit the selected loose item to the game's server pickup logic after releasing interact. The bot checks for inventory changes and rechecks the target first. Empty weapon models are excluded from navigation. Older runtimes keep the input-only behavior.
+
 Healthy bots without usable weapons or with very little ammunition favor supplies. A bot with an empty gun seeks ammunition and approaches automatic pickups on foot. Retreat becomes more likely at critical health. Equipped bots can pursue enemies, shoot, use recognized throwables and anti-vehicle gear, and attempt healing and armor use.
 
 The server's `Firestorm pickup` summary separates observations, presses and inventory gains. Repeated scans can count the same item. `Firestorm inventory` reports weapon lists, slots, crate handoffs and sampled input. `Firestorm kit` reports deployment defaults and distinguishes a gun gain accompanied by removal of the original pickup (`gunPaired`) from a gain without removal evidence (`gunUnverified`). `Firestorm jump` also reports resource-targeted glides.

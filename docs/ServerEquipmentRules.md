@@ -100,8 +100,26 @@ The direction to the target must also stay within one degree of the start of the
 live check before the press cancels a missing target and restarts aim if the pickup has moved over 1 cm.
 An instant loose pickup gets a 0.20 second press after 0.15 seconds of steady aim. A closer retry holds
 for at least 1.25 seconds. On that retry, a low target prompts a crouch request and a 0.35 second settling
-interval. The observed pose determines the eye height. Timed interactions honor their own duration.
+interval. The controller allows up to 0.45 seconds for the crouch to take effect before continuing
+with the observed eye height. Timed interactions honor their own duration.
 Automatic weapon switching pauses during precise interactions and pending reads.
+
+On a compatible server, `ReadFirestormLoot` rechecks the selected entity, including the live
+weapon entry. The shared map scan does not call it for each observation. A short delay after
+release lets automatic pickup or ordinary interaction update the inventory first. The bot then
+rechecks the original reference, reservation, location, facing, line of sight, pose and inventory.
+Only an uninterrupted hold can reach `TryFirestormPickup(soldier, source)`, once per attempt.
+The game owns the transfer and the ground item. A submitted request keeps a readback window of
+at least 1.5 seconds, even if an urgent move takes over. Older runtimes retain ordinary input.
+
+`Firestorm native loot` reports selected entity inspections, empty weapon models (`spent`),
+requests passed to the game (`submitted`, including `gunSubmitted`), local cancellations
+(`skipped`), older hosts (`legacy`), code mismatch and refusals for phase, actor, item,
+distance, occlusion and unsupported loot. When a local check cancels a request, `Firestorm skipped`
+separates interrupted aim, actor state, inventory change, lost target, motion and new obstructions.
+Dispatch alone never increments inventory counters.
+`Firestorm alignment` separates failed direction calls, missing vectors, invalid geometry,
+requests to crouch and retries sent without observing the crouch.
 
 The controller samples slots 0 through 11 and counts ammunition only on guns in slots 0 and 1. The Medic
 kit's additional empty table entry is unused. An empty firearm can be recognized from its projectile data.

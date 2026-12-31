@@ -75,6 +75,26 @@ function Resources.GroundState(attempt)
     return entityEnabled(source) and "present" or nil
 end
 
+local function nativeState(source)
+    return PlayerManager:ReadFirestormLoot(source)
+end
+
+-- Only check selected targets, never every entity in the map scan. A disabled
+-- model or an empty weapon entry rules out another use, but neither proves
+-- that this bot received the item.
+local function usable(item,source)
+    if not item.loose or metrics.readMissing then return true end
+    local ok,status=pcall(nativeState,source)
+    if not ok or type(status)~="number" or status==-1 then
+        if status==-1 then metrics.mismatch+=1 end
+        metrics.readMissing=true
+        return true
+    end
+    metrics.inspected+=1
+    if status==-8 then metrics.spent+=1 end
+    return status~=-4 and status~=-7 and status~=-8
+end
+
 local function markUnavailable(entity,now)
     local id = value(entity,"uniqueId")
     if id ~= nil and identityMap then
@@ -405,7 +425,7 @@ function Resources.Refresh(item,now,beforeUse)
     if not source or (not beforeUse and now < (item.checkAt or 0)) then return true end
     item.checkAt = now+0.2
     if value(source,"isValid")==true and tostring(value(source,"uniqueId"))==item.identity
-        and entityEnabled(source) then
+        and entityEnabled(source) and usable(item,source) then
         local tf = value(source,"transform")
         local p = tf and tf.trans
         if p and vector.magnitude(p-item.at)<=6
@@ -416,6 +436,7 @@ function Resources.Refresh(item,now,beforeUse)
         end
     end
     item.disabledAt,item.expires,item.owner,item.reserved,item.source = now,now,nil,nil,nil
+    item.blocked = math.max(item.blocked or 0,now+2)
     metrics.unavailable += 1
     return false
 end
@@ -636,6 +657,10 @@ function Resources.Reset()
         gunPaired=0,gunUnverified=0,gunStillThere=0,gunMissing=0,gunUntracked=0,gunHandOnly=0,taps=0,
         aimRead=0,aimInCone=0,aimCentered=0,crouchUses=0,aimNoHand=0,aimUnavailable=0,
         gunLoose=0,gunBlank=0,gunMelee=0,settleResets=0,movedBeforeUse=0,
+        inspected=0,spent=0,submitted=0,gunSubmitted=0,nativeSkipped=0,legacy=0,
+        lostAim=0,notOnFoot=0,inventoryChanged=0,lostItem=0,shifted=0,blockedAgain=0,
+        mismatch=0,phaseDenied=0,actorDenied=0,itemGone=0,tooFar=0,occluded=0,unsupportedLoot=0,
+        nativeErrors=0,aimError=0,aimMissing=0,aimInvalid=0,crouchRequested=0,crouchMiss=0,
         visualAssets=0,weaponAssets=0,ammoClasses=0,ammoTypes=0,interactionDistances=0,
         interactionAngles=0,interactionDurations=0}
     sites, cursor, nextRead, count, errors = {}, 0, 0, 0, 0
