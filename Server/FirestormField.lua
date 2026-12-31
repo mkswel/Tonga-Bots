@@ -24,6 +24,29 @@ local function dataName(d)
     return d.Name or d.name
 end
 
+-- BFV WeaponClassEnum is exposed numerically on some hosts. Only use
+-- explicit firearm categories as a fallback. Zero is the default calibre
+-- on many unrelated assets. An empty magazine never makes a gun usable.
+local gunClasses = {wcAssault=true,wcShotgun=true,wcSmg=true,wcLmg=true,wcSniper=true}
+local function classKind(d)
+    local class = d.WeaponClass
+    if type(class)=="number" then
+        if class==39 then return "blank" end
+        if class>=16 and class<=20 then return "gun" end
+    else
+        local symbol = tostring(class):match("(wc%w+)$")
+        if symbol=="wcUnarmed" then return "blank" end
+        if gunClasses[symbol] then return "gun" end
+    end
+end
+
+local function projectile(d)
+    local firing = d.WeaponFiring
+    local primary = firing and firing.PrimaryFire
+    local shot = primary and primary.Shot
+    return shot and shot.ProjectileData
+end
+
 local function isType(d,name)
     return d:Is(name)
 end
@@ -44,14 +67,17 @@ local function weaponName(w)
         if name and (name:find("NoPrimaryWeapon",1,true) or name:find("NoSecondaryWeapon",1,true)) then
             return name
         end
-        local firing = d.WeaponFiring
-        local primary = firing and firing.PrimaryFire
-        local shot = primary and primary.Shot
-        if shot and shot.ProjectileData and matches(shot.ProjectileData,"MissileEntityData") then
+        local readable,shot = pcall(projectile,d)
+        if readable and shot and matches(shot,"MissileEntityData") then
             return "Launcher_AntiTank"
         end
-        if shot and shot.ProjectileData and matches(shot.ProjectileData,"BulletEntityData") then
+        if readable and shot and matches(shot,"BulletEntityData") then
             return name or "Firearm", true
+        end
+        if not readable or not shot then
+            local known,kind = pcall(classKind,d)
+            if known and kind=="blank" then return "BlankWeaponBlueprint" end
+            if known and kind=="gun" then return name or "Firearm",true end
         end
         return name
     end
@@ -77,7 +103,10 @@ end
 
 local function finishGain(s,attempt,now,openedContainer,gun)
     local item=attempt.item
-    if gun then
+    if gun and not item.loose then
+        -- A nearby generic prompt can disappear without consuming a gun.
+        Resources.Metrics().gunUnverified+=1
+    elseif gun then
         s.gunProof={item=item,source=attempt.source,identity=attempt.identity,nextCheck=now,deadline=now+2}
         checkRemoval(s,now)
     elseif openedContainer or Resources.GroundState(attempt)=="gone" then
@@ -119,8 +148,19 @@ local function inspect(bot, list, now, hand)
         if w then mask += 2^slot end
         -- On a switch the held weapon may be published before the array.
         -- Only a hand explicitly assigned to a firearm slot can fill the gap.
-        if not w and slot<=1 and inv.current==slot and hand then
-            w,inv.handOnly = hand,true
+        if slot<=1 and inv.current==slot and hand then
+            if not w then
+                w,inv.handOnly = hand,true
+            elseif w.data~=hand.data and rounds(w)==0 then
+                -- Some lists retain a blank slot while the selected weapon
+                -- has already changed. Require independent firearm evidence
+                -- in the hand before replacing an occupied array reading.
+                if inv.handData~=hand.data then
+                    local ok,_,gun=pcall(weaponName,hand)
+                    inv.handData,inv.handGun=hand.data,ok and gun==true
+                end
+                if inv.handGun then w,inv.handOnly=hand,true end
+            end
         end
         if slot==7 then continue end
         local n = rounds(w)
@@ -140,7 +180,7 @@ local function inspect(bot, list, now, hand)
         end
         if slot<=1 and w then
             local name = bot.loadoutNames[slot] or ""
-            if name:find("NoPrimaryWeapon",1,true) or name:find("NoSecondaryWeapon",1,true) then
+            if name=="BlankWeaponBlueprint" or name:find("NoPrimaryWeapon",1,true) or name:find("NoSecondaryWeapon",1,true) then
                 placeholders += 1
             elseif n>0 or inv.bullet[slot] then
                 firearms += 1
@@ -316,7 +356,10 @@ function Field.Prepare(bot,soldier,now)
     local inv = s.inv
     if s.gunProof then checkRemoval(s,now) end
     inv.health = Perception.HealthFraction(soldier.health,soldier.maxHealth)
-    s.eyeHeight = Perception.EyeHeight(soldier.pose or 0)
+    local height=Perception.EyeHeight(soldier.pose or 0)
+    if s.eyeHeight~=height then
+        s.eyeHeight,s.alignedAt,s.reachAt=height,nil,nil
+    end
     -- The native weapons list can allocate. Poll it slowly while searching.
     -- Recheck on firing/selection and pending pickup transitions.
     local wc = soldier.weaponsComponent
@@ -324,13 +367,20 @@ function Field.Prepare(bot,soldier,now)
     local pending = s.pending
     if pending and pending.pressed and not pending.sampled and now>=pending.started+0.08 then
         pending.sampled = true
-        if pending.aim and wc and wc.currentWeapon then
-            local ok,cosine=pcall(readDirection,wc.currentWeapon,pending.feet,s.eyeHeight,pending.aim)
-            if ok and type(cosine)=="number" then
-                local m=Resources.Metrics()
-                m.aimRead+=1
-                if cosine>=math.cos(math.rad(20)) then m.aimInCone+=1 end
-                if cosine>=PICKUP_AIM_COS then m.aimCentered+=1 end
+        if pending.aim then
+            local m=Resources.Metrics()
+            local hand=wc and wc.currentWeapon
+            if not hand then
+                m.aimNoHand+=1
+            else
+                local ok,cosine=pcall(readDirection,hand,pending.feet,s.eyeHeight,pending.aim)
+                if ok and type(cosine)=="number" then
+                    m.aimRead+=1
+                    if cosine>=math.cos(math.rad(20)) then m.aimInCone+=1 end
+                    if cosine>=PICKUP_AIM_COS then m.aimCentered+=1 end
+                else
+                    m.aimUnavailable+=1
+                end
             end
         end
         local ok,level = pcall(function()
@@ -406,6 +456,7 @@ local function release(s,now,delay)
     s.windowEntry,s.windowRoute,s.windowCrossed,s.windowFailed = nil,nil,nil,nil
     s.reachAt,s.obstructed,s.alignedAt,s.backOut,s.retryApproach,s.entry = nil,nil,nil,nil,nil,nil
     s.precise,s.nearDeadline,s.holdUntil,s.checkedFeet,s.pickupHeld = nil,nil,nil,nil,nil
+    s.alignedRay=nil
     -- Despawning the object can precede the weapon component update.
     -- Keep only an input actually sent, until its original deadline.
     if s.pending and not s.pending.pressed then s.pending=nil end
@@ -456,9 +507,13 @@ function Field.Pressed(bot)
         pending.pressed = true
         local m = Resources.Metrics()
         m.presses += 1
+        if pending.retry and pending.item.loose and s.eyeHeight==1.0 then m.crouchUses+=1 end
         if pending.item.kind=="weapon" or pending.item.kind=="sidearm" then
             if not s.inv.readable then m.gunNoList += 1
             elseif s.inv.mask%4==0 then m.gunNoSlots += 1 end
+            if pending.item.loose then m.gunLoose+=1 end
+            if s.inv.placeholders==2 then m.gunBlank+=1 end
+            if s.inv.current==7 then m.gunMelee+=1 end
         end
         if pending.item.kind=="container" then
             s.drop = {at=pending.item.at,box=pending.item,started=pending.started,ready=s.holdUntil,
@@ -527,6 +582,10 @@ local function useNearby(bot,tf,now,dt,item,d)
     bot.move.sprint,bot.move.prone,bot.wantCrouch = false,false,false
     local aim = lootAimPoint(p,item)
     local eyeHeight = s.eyeHeight or 1.6
+    -- On the closer retry use the normal crouch controller for floor loot.
+    -- Wait for the measured pose to settle before sending another edge.
+    local lower=s.retryApproach and item.loose and aim.y<=feet.y+0.45
+    if lower then bot.wantCrouch=true end
     local ax,az = aim.x-feet.x,aim.z-feet.z
     local horizontal = math.sqrt(ax*ax+az*az)
     local forward = tf.forward
@@ -554,12 +613,37 @@ local function useNearby(bot,tf,now,dt,item,d)
         if now>=s.nearDeadline then release(s,now,8) end
         return "owned","Firestorm walk to loot"
     end
+    -- Direction can change while the soldier decelerates or the drop rolls.
+    -- Compare with the start of this interval, since a ray computed from
+    -- the current aim command alone cannot establish stability over time.
+    if item.loose and not s.sent then
+        local ray=vector.normalize(aim-feet-vector.create(0,eyeHeight,0))
+        if not s.alignedAt or not s.alignedRay or vector.dot(ray,s.alignedRay)<PICKUP_AIM_COS then
+            if s.alignedAt then Resources.Metrics().settleResets+=1 end
+            s.alignedAt,s.alignedRay=now,ray
+        end
+        if now>=s.nearDeadline then
+            release(s,now,8)
+            return "owned","Firestorm release moving loot"
+        end
+    end
     s.alignedAt = s.alignedAt or now
     s.usingAt = now
-    if not s.sent and now-s.alignedAt>=0.15 then
+    if not s.sent and now-s.alignedAt>=(lower and 0.35 or 0.15) then
         if bot.sentLevels and EntryInputActionEnum and bot.sentLevels[EntryInputActionEnum.EIAInteract]==1 then
             bot.action.interact = false
             return "owned","Firestorm release interaction"
+        end
+        if item.loose then
+            if not Resources.Refresh(item,now,true) then
+                release(s,now)
+                return "owned","Firestorm release missing loot"
+            end
+            if vector.magnitude(item.at-p)>0.01 then
+                Resources.Metrics().movedBeforeUse+=1
+                s.alignedAt,s.reachAt=nil,nil
+                return "owned","Firestorm track rolling loot"
+            end
         end
         -- A door or another object may have moved during alignment.
         if obstructed(s,feet,p,now) then

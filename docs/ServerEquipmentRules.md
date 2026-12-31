@@ -61,6 +61,10 @@ This integration adds the checks needed by the plugin's own class selection and 
   and the permitted melee default in slot 7. It leaves the remaining entries, including objective, squad and
   medical slots, under game control. Only conflicting defaults receive replacements. If all defaults match,
   the plugin skips `ApplyCustomization` and leaves active slot selection to the game.
+- Before hangar deployment is allowed, at most one ready bot selects a kit every 0.35 seconds. This does
+  not create a soldier. Deployment reuses the plan only for the same team, selected kit and rules snapshot.
+  If the game assigns a seat directly, the controller discards a mismatched preselection and rebuilds an
+  eligible plan after a rules change without switching the seated player's kit.
 - The class kit and soldier blueprint serve different purposes. `MP_Soldier_Dakar` contains the expanded
   inventory, shared ammo and loot drop components. The hangar and replacement deployment paths request this
   loaded soldier blueprint through `CreateSoldier`. A missing or incompatible asset leaves selection to the
@@ -75,24 +79,37 @@ deployment. The warning is limited until the settings recover.
 
 [FirestormResources.lua](../Server/FirestormResources.lua) reserves 768 of its 4096 records for static loot
 points. Crate interactions give the shared loose-item iterator priority within its existing twelve-entity
-batch. The controller checks the position and availability of selected live entities at most five times a
-second. A consumed weapon drops out of local and strategic navigation without hiding a different gun beside it.
+batch. On approach the controller checks selected live entities at most five times a second, with one extra
+check before a loose-item press. A consumed weapon drops out of local and strategic navigation without hiding
+a different gun beside it.
 The 192 strategic destinations include up to 32 gun locations, 16 ammunition locations and 144 other sites.
 An unarmed bot prioritizes a gun. A bot with an empty firearm prioritizes ammunition. Equipped bots retain
 the preference for special sites. Landing probes share a queue so a skipped probe preserves earlier contact
 observations. A stable bot can use a local roof or hillside hit even when the planned landing elevation differs.
+Replacement soldiers using ground samples check the water surface and play area at the snapped point,
+the sampled landing and the ground under the transport. A mesh snap must stay within 1.5 m vertically.
+If none is usable, that ground attempt is skipped. A body still at its spawn point waits for contact
+without gliding. Both the first parachute request and a retry must fall within 8–18 seconds of exit.
 
 [FirestormField.lua](../Server/FirestormField.lua) checks for newly observed drops within eight metres of a
 crate and two metres vertically. A handoff releases the old interaction before aiming at the new target.
 It does not count as a container gain. Confirmation of an opening requires both a disabled crate interaction
 and a new drop. A bot keeps facing a selected door for up to 1.25 seconds while the native interaction runs.
 Loose items require the body heading to be within three degrees and the commanded view within one degree.
-Instant loose pickups use a 0.20 second press. A closer retry holds for at least 1.25 seconds. Timed interactions
-honor their own duration. Automatic weapon switching pauses during precise interactions and pending reads.
+The direction to the target must also stay within one degree of the start of the settling interval. A final
+live check before the press cancels a missing target and restarts aim if the pickup has moved over 1 cm.
+An instant loose pickup gets a 0.20 second press after 0.15 seconds of steady aim. A closer retry holds
+for at least 1.25 seconds. On that retry, a low target prompts a crouch request and a 0.35 second settling
+interval. The observed pose determines the eye height. Timed interactions honor their own duration.
+Automatic weapon switching pauses during precise interactions and pending reads.
 
 The controller samples slots 0 through 11 and counts ammunition only on guns in slots 0 and 1. The Medic
 kit's additional empty table entry is unused. An empty firearm can be recognized from its projectile data.
+If projectile data is missing, the explicit assault, shotgun, SMG, LMG and sniper classes in slots 0 and 1
+identify a gun. The numeric or symbolic unarmed class identifies a placeholder. A default calibre alone
+does not establish that a gun is present. A gun with no rounds triggers ammunition search and cannot fire.
 If the array entry is missing, a held weapon with an explicit primary or secondary slot can supply that reading.
+If a zero-round entry still exists, a different held weapon must also have firearm data to take precedence.
 The occupancy mask still describes the original array. Proximity ammo gains require an increase in ammunition.
 A stack that may have ammunition left becomes available again after a short cooldown. All loot comes through
 native interaction or automatic pickup. The controller never installs a weapon from a ground asset.
@@ -108,7 +125,8 @@ either slot object in a readable list. `gunNoChange` counts expired firearm atte
 slot 7 in hand (`meleeHand`), melee pursuit enabled (`meleeLocked`), empty readable arrays (`emptyLists`)
 and objective or squad entries (`utility`). `doorOpens` counts actual door state changes and `taps` counts
 short requests. `gunGains` counts observed increases in firearm count, including `gunHandOnly` readings.
-`gunPaired` also requires the original live entity to become invalid or explicitly consumed. The check allows
+`gunPaired` also requires the original loose item to become invalid or explicitly consumed. A generic prompt
+alone cannot supply that evidence. The check allows
 two seconds for removal after inventory gain. `gunUnverified` records gains without that evidence. A temporary
 interaction lock or an index eviction cannot prove removal. On timeouts with unchanged inventory,
 `gunStillThere`, `gunMissing` and `gunUntracked` distinguish a present, removed or uncertain original entity.
@@ -119,6 +137,11 @@ iterator reports -1 and unrecognized assets count as unknown. On each loose inte
 the held weapon's shoot direction at most once. `aimRead` counts usable directions, `aimInCone` counts those
 within the soldier loot interaction's 20 degree cone and `aimCentered` counts those within one degree.
 This direction is independent of the commanded view. It does not report the game's selected interaction target.
+`preselected` counts living bots whose plan came from warmup. `crouchUses` counts loose-item retries
+with a confirmed crouching eye height. The `Firestorm focus` summary counts firearm presses targeting loose
+entities (`gunLoose`), showing two placeholders (`gunBlank`) or showing slot 7 in hand (`gunMelee`).
+These counts can overlap. `settleResets` and `movedBeforeUse` count direction and position changes.
+`aimNoHand` and `aimUnavailable` distinguish a missing held weapon from an unusable direction sample.
 
 ## Melee-only combat
 

@@ -287,10 +287,10 @@ local function jumpDue(s, now, team, vehicle)
     local routeT = route and route.t
     if type(routeT) ~= "number" or routeT <= 0 or routeT >= 1 then routeT = 0.5 end
     s.dropRoute = {
-        -- ReadFirestorm publishes -1 while native flight progress is
-        -- unavailable. That diagnostic value cannot be passed to the drop
-        -- fallback, which deliberately rejects out-of-range progress.
+        -- A measured aircraft can be usable while ReadFirestorm still
+        -- reports -1. Preserve the route for bounded seat retries.
         t = routeT,
+        ground = track.ground,
         x = (vehicle and vehicle.transform and vehicle.transform.trans and vehicle.transform.trans.x) or (route and route.x) or 0,
         y = (vehicle and vehicle.transform and vehicle.transform.trans and vehicle.transform.trans.y) or (route and route.y) or 700,
         z = (vehicle and vehicle.transform and vehicle.transform.trans and vehicle.transform.trans.z) or (route and route.z) or 0,
@@ -421,7 +421,10 @@ end
 function Round.Observe(bot, soldier, body, now, spawner, manDown)
     local s, p = bot.dakar, bot.player
     if not s or s.state == "Eliminated" then return end
-    if soldier and s.accepted and bot.pendingLoadout then spawner.FinishBoarding(bot, soldier) end
+    if soldier and bot.pendingLoadout and (s.accepted or (bot.pendingLoadout.preparedFor
+        and (s.state=="OnPlane" or (p.inVehicle and transport(p.vehicle))))) then
+        spawner.FinishBoarding(bot,soldier)
+    end
     if s.state == "Waiting" or s.state == "OnPlane" then
         if p.inVehicle and (s.state == "OnPlane" or transport(p.vehicle)) then
             if s.state ~= "OnPlane" then
@@ -505,7 +508,7 @@ function Round.Observe(bot, soldier, body, now, spawner, manDown)
                 and movingAt and now - movingAt < 0.5
                 and now >= s.nextTry and s.tries < 3 and jumpDue(s, now, p.teamId) and now >= nextExit then
                 nextExit, s.nextTry, s.tries = now + 0.08*(1+load), now + 0.8, s.tries + 1
-                if spawner.DropFromFlight(bot, dropRoute, s.landing) then
+                if spawner.DropFromFlight(bot, s.dropRoute or dropRoute, s.landing) then
                     stats.drops += 1
                     recordExit(now)
                     falling(s, now)
@@ -624,9 +627,18 @@ function Round.Air(bot, tf, now, dt, steering, flags, water)
     if s.state ~= "FreeFall" and s.state ~= "Parachuting" then return true end
     local feet = tf.trans
     local elapsed = now - s.left
-    chooseLanding(bot, s, feet, now, water)
+    -- A body created at a sampled ground point is already at its destination.
+    -- Let contact settle there before issuing any further movement input.
+    if s.groundSpawn and vector.magnitude(feet-s.groundSpawn)<=1.5 then
+        s.landing,s.floor=s.groundSpawn,s.groundSpawn.y
+    else
+        s.groundSpawn=nil
+        chooseLanding(bot, s, feet, now, water)
+    end
     s.chuteDelay = s.chuteDelay or 8 + math.random()*9.9
-    if s.landing then
+    if s.groundSpawn then
+        bot.move.forward=0
+    elseif s.landing then
         local dx, dz = s.landing.x - feet.x, s.landing.z - feet.z
         local d2 = dx*dx + dz*dz
         if d2 > 12^2 then
@@ -640,7 +652,7 @@ function Round.Air(bot, tf, now, dt, steering, flags, water)
         steering.Face(bot, tf, dx, dz, dt)
         bot.move.forward = 0.35
     end
-    if now >= s.checkAt or (not s.pressed and elapsed >= s.chuteDelay and s.state=="FreeFall" and s.at ~= now) then
+    if now >= s.checkAt or (not s.pressed and elapsed >= s.chuteDelay and elapsed<=18 and s.state=="FreeFall" and s.at ~= now) then
         s.checkAt = now + 0.18 + load * 0.08
         local speed = s.y and (feet.y-s.y)/math.max(0.01, now-s.at) or 0
         s.y, s.at = feet.y, now
@@ -651,12 +663,12 @@ function Round.Air(bot, tf, now, dt, steering, flags, water)
         end
         -- Count from observed seat departure, including automatic exits.
         -- Do not toggle a canopy the game has already opened.
-        if s.state == "FreeFall" and speed < -7 and elapsed >= s.chuteDelay and not s.pressed then
+        if s.state == "FreeFall" and speed < -7 and elapsed >= s.chuteDelay and elapsed<=18 and not s.pressed then
             stats.presses = (stats.presses or 0) + 1
             stats.minDelay = math.min(stats.minDelay or elapsed, elapsed)
             stats.maxDelay = math.max(stats.maxDelay or elapsed, elapsed)
             s.pressed, s.pressUntil = now, now + 0.15
-        elseif speed < -10 and s.pressed and s.state == "FreeFall" and not s.retried and now - s.pressed >= 0.85 then
+        elseif speed < -10 and elapsed<=18 and s.pressed and s.state == "FreeFall" and not s.retried and now - s.pressed >= 0.85 then
             s.retried, s.pressUntil = true, now + 0.15
         end
         -- The planned landing elevation can be a valley hundreds of metres
@@ -686,6 +698,7 @@ function Round.Air(bot, tf, now, dt, steering, flags, water)
             if s.contact >= 3 then
                 s.state, s.inAir, bot.fall, bot.move.forward = "Alive", false, nil, 0
                 s.landing,s.airResource,s.pressUntil,bot.move.parachute = nil,nil,nil,false
+                s.groundSpawn=nil
                 if localGround then stats.localGround+=1 end
                 local surface = NavMesh:GetWaterSurface(feet)
                 if swimming or (surface and surface > feet.y + 0.6) then stats.waterLandings += 1 end
@@ -1016,7 +1029,7 @@ function Round.Report(now, bots, elapsed)
     local armed, empty, moving, held, approaching = 0, 0, 0, 0, 0
     local sampled,components,readable,primary,secondary,placeholders,unknown,rounds = 0,0,0,0,0,0,0,0
     local dakarKits,untouched,meleeHand,meleeLocked,emptyLists,utility,doorOpens = 0,0,0,0,0,0,0
-    local explicitBody,teamBody=0,0
+    local explicitBody,teamBody,preselected=0,0,0
     for id in pairs(transports) do if id ~= "route" then aircraft += 1 end end
     for _, bot in ipairs(bots) do
         local s = bot.dakar
@@ -1027,6 +1040,7 @@ function Round.Report(now, bots, elapsed)
             if plan and plan.native then
                 dakarKits+=1
                 if plan.explicitBody then explicitBody+=1 elseif plan.teamBody then teamBody+=1 end
+                if plan.preselected then preselected+=1 end
                 if plan.overrides==0 then untouched+=1 end
             end
             if bot.meleeOnly then meleeLocked+=1 end
@@ -1099,9 +1113,11 @@ function Round.Report(now, bots, elapsed)
             dakarKits,untouched,meleeHand,meleeLocked,emptyLists,utility,m.taps,m.gunPaired,m.gunUnverified,
             m.gunStillThere,m.gunMissing,m.gunUntracked,m.gunHandOnly,doorOpens))
         local ok,dakar,standard,unknown=pcall(bodyCounts)
-        log(string.format("Firestorm body: explicit=%d team=%d spawner=%d dakarBodies=%d standardBodies=%d unknownBodies=%d aimRead=%d aimInCone=%d aimCentered=%d",
+        log(string.format("Firestorm focus: gunLoose=%d gunBlank=%d gunMelee=%d settleResets=%d movedBeforeUse=%d aimNoHand=%d aimUnavailable=%d",
+            m.gunLoose,m.gunBlank,m.gunMelee,m.settleResets,m.movedBeforeUse,m.aimNoHand,m.aimUnavailable))
+        log(string.format("Firestorm body: explicit=%d team=%d spawner=%d dakarBodies=%d standardBodies=%d unknownBodies=%d aimRead=%d aimInCone=%d aimCentered=%d preselected=%d crouchUses=%d",
             explicitBody,teamBody,dakarKits-explicitBody-teamBody,ok and dakar or -1,ok and standard or -1,
-            ok and unknown or -1,m.aimRead,m.aimInCone,m.aimCentered))
+            ok and unknown or -1,m.aimRead,m.aimInCone,m.aimCentered,preselected,m.crouchUses))
     end
     table.clear(peaks)
     worst = 0

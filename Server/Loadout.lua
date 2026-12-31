@@ -180,7 +180,7 @@ end
 function Loadout.Apply(bot, soldier, plan)
     if not plan.nativeDakar or plan.overrides>0 then soldier:ApplyCustomization(plan.customization) end
     bot.dakarLoadout = plan.firestorm and {native=plan.nativeDakar,overrides=plan.overrides,
-        explicitBody=plan.explicitBody,teamBody=plan.teamBody} or nil
+        explicitBody=plan.explicitBody,teamBody=plan.teamBody,preselected=plan.preparedFor~=nil} or nil
     bot.loadoutNames = plan.names
     bot.rulesMelee, bot.meleeOnly = plan.hasMelee, plan.meleeOnly
 end

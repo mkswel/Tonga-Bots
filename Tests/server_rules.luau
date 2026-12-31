@@ -528,7 +528,52 @@ do
     spawner.OnLevelLoaded()
     assets[path]=container('SoldierEntityData',{})
     check(spawner.SpawnSteps(b,true) and created==5 and b.dakarLoadout.teamBody,'reject an entity data object as a blueprint')
+    b.player.soldier=nil
+    b.dakar={state='OnPlane'}
+    modules.Water.Surface=function(p) return p.x<55 and 22 or nil end
+    modules.Water.IsDeep=no
+    local route={x=0,y=400,z=0,dx=1,dz=0}
+    check(not spawner.DropFromFlight(b,route,vector.create(50,0,0)) and created==5,
+        'do not put a replacement on the seabed when shallow water heuristics report dry')
+    route.ground=vector.create(60,1,0)
+    check(spawner.DropFromFlight(b,route,vector.create(50,0,0)) and b.dakar.groundSpawn.x==60 and created==6,
+        'use the second verified terrain sample when the first one is wet')
+    b.player.soldier=nil
+    host.Game.IsOutsideCombatArea=yes
+    check(not spawner.DropFromFlight(b,route,vector.create(60,0,0)) and created==6,
+        'never put a replacement out of bounds')
     print('PASS native Dakar soldier blueprint, flight replacement and unsupported optional argument')
+end
+do
+    local rules=boot()
+    local spawner=host.require('BotSpawner')
+    mode='DakarDuo0'
+    local knife=weapon('knife/ready',1)
+    kit('Gameplay/Kits/CombatRoles/AlliedAssault_Base_Dakar',{[7]={knife}})
+    local a,b=bot(1),bot(1)
+    a.player.isInGame,b.player.isInGame=true,true
+    spawner.PrepareDakarKit({a,b},0)
+    spawner.PrepareDakarKit({a,b},0.1)
+    check(calls==1 and a.pendingLoadout and not b.pendingLoadout and not a.player.soldier,
+        'preselection is bounded and does not deploy a soldier')
+    spawner.PrepareDakarKit({a,b},0.4)
+    check(calls==2 and b.pendingLoadout.preparedFor==1,'prepare the second native seat')
+    a.player.selectedKit=table.clone(a.player.selectedKit)
+    check(spawner.SelectKit(a) and calls==2,'reuse the same selected kit while rules and team are unchanged')
+    settings.EnableMeleeWeapons=false
+    rules.Reset()
+    local applied=0
+    spawner.FinishBoarding(a,{ApplyCustomization=function() applied+=1 end})
+    check(applied==1 and not a.rulesMelee and not a.pendingLoadout and calls==2,
+        'automatic boarding rechecks changed melee rules without switching kit')
+    check(spawner.SelectKit(b) and calls==3 and not b.pendingLoadout.hasMelee,'recheck changed rules on deployment')
+    local c=bot(1)
+    c.player.isInGame=true
+    spawner.PrepareDakarKit({c},1.2)
+    c.player.selectedKit=nil
+    spawner.FinishBoarding(c,{ApplyCustomization=function() applied+=1 end})
+    check(applied==1 and not c.pendingLoadout and not c.dakarLoadout,'discard preselection on a different native kit')
+    print('PASS bounded Firestorm warmup kit selection and rule changes')
 end
 print('PASS random filtering, obsolete assets and Firestorm restrictions')
 

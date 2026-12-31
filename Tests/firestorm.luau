@@ -744,6 +744,8 @@ do
     assert(descend(15,220) and high.dakar.pressed == 15)
     assert(not descend(15.3,219))
     assert(high.dakar.state=="Parachuting")
+    high.dakar.state,high.dakar.pressed,high.dakar.pressUntil="FreeFall",nil,nil
+    assert(not descend(58,170) and not high.dakar.pressed,"no delayed parachute on a later fall")
     for i=1,5 do
         world.RaycastHits=no
         descend(16+i*0.3,200)
@@ -836,6 +838,14 @@ do
     round.Observe(bot,nil,nil,21,spawner)
     assert(drops==1 and bot.dakar.state=="FreeFall" and bot.dakar.inAir,
         string.format("fallback drops=%d state=%s inAir=%s",drops,tostring(bot.dakar.state),tostring(bot.dakar.inAir)))
+    local point=vector.create(50,120,50)
+    bot.dakar.groundSpawn=point
+    bot.dakar.landing=vector.create(200,0,500)
+    for i=1,5 do
+        round.Air(bot,{trans=point},23+i*0.3,0.1,{Face=noop},0)
+        assert(bot.move.forward==0 and not bot.move.parachute,"ground replacement must not glide toward another site")
+    end
+    assert(bot.dakar.state=="Alive" and not bot.dakar.groundSpawn)
     print("PASS delayed soldier publication uses a flight drop fallback")
     plane = 0
 end
@@ -1037,6 +1047,7 @@ do
     testPerception.IsSightBlocked=function(_,to) return to.y<0.6 end
     for i=45,51 do step(i/10) end
     assert(down and m.loosePresses==1 and m.gunTries==1 and m.looseSeen==1 and m.confirmed==0)
+    assert(m.gunLoose==1 and m.gunMelee==1 and m.gunBlank==1 and m.aimNoHand==1)
     assert(math.abs(actor.steer.viewPitch-math.atan2(0.09-1.6,1.5))<0.001,"aim at local point on ground")
     parts[12]=part("HealingItem",3)
     parts[1]=part("NoPrimaryWeapon",0)
@@ -1083,7 +1094,7 @@ do
     do
         local wc=soldier.weaponsComponent
         soldier.ApplyCustomization=function() error("no fallback weapons during a pickup") end
-        local function request()
+        local function request(movement)
             table.clear(parts)
             wc.currentWeaponSlot,wc.currentWeapon=7,part("Melee",1)
             wc.currentWeapon.GetShootSpace=function()
@@ -1100,6 +1111,34 @@ do
             for i=1,20 do step(i/10) end
             assert(m.presses==0 and not down and not s.armed,"release an old interaction before tapping")
             actor.sentLevels[5]=0
+            if movement then
+                local item=assert(s.item)
+                item.checkAt=3
+                if movement=="soldier" then
+                    tf.trans=vector.create(102.25,0,0)
+                elseif movement=="drop" then
+                    loose[1].transform.trans=vector.create(103.25,0,0)
+                else
+                    loose[1].isValid=false
+                end
+                local function decide(t)
+                    actor.action,actor.move={interact=false},{forward=0,strafe=0}
+                    field.Prepare(actor,soldier,t)
+                    field.Decide(actor,soldier,tf,{},nil,t,0.1,{})
+                    return actor.action.interact
+                end
+                assert(not decide(2.1) and not s.pending and m.presses==0)
+                if movement=="soldier" then assert(m.settleResets==1) end
+                if movement=="drop" then assert(m.movedBeforeUse==1) end
+                if movement=="removed" then
+                    assert(not s.item and not item.owner)
+                else
+                    assert(not decide(2.2) and decide(2.4))
+                    assert(math.abs(actor.steer.viewPitch-math.atan2(-1.6,1.25))<0.001)
+                end
+                tf.trans=vector.create(102,0,0)
+                return
+            end
             step(2.1)
             assert(down and m.presses==1 and m.taps==1 and m.gunNoSlots==1)
             step(2.2)
@@ -1108,6 +1147,10 @@ do
             assert(not down and m.presses==1 and m.confirmed==0 and not next(parts))
             return s.pending.item
         end
+        request("soldier")
+        request("drop")
+        request("removed")
+        print("PASS settle after deceleration, re-aim at rolling loot and cancel a vanished target before use")
         for _,state in ipairs({"gunStillThere","gunMissing","gunUntracked"}) do
             local item=request()
             if state=="gunMissing" then loose[1].isValid=false end
@@ -1117,6 +1160,28 @@ do
             assert(m.gunPaired==0 and m.gunGains==0 and not s.armed and not next(parts))
         end
         print("PASS instant native press, release, timeout and unavailable or missing pickup without grants")
+        request()
+        tf.trans=vector.create(101,0,0)
+        step(3.6)
+        tf.trans=vector.create(102.4,0,0)
+        step(3.7)
+        assert(actor.wantCrouch and not down)
+        soldier.pose=1
+        step(3.9)
+        step(4.1)
+        assert(not down and m.presses==1,"wait for fresh aim after the posture change")
+        step(4.3)
+        assert(down and m.crouchUses==1 and m.presses==2 and m.taps==1)
+        assert(math.abs(actor.steer.viewPitch-math.atan2(-1,1.1))<0.001)
+        soldier.pose,tf.trans=0,vector.create(102,0,0)
+        print("PASS one closer crouched retry with updated eye height")
+        local prompt=request()
+        prompt.loose=false
+        loose[1].isValid=false
+        wc.currentWeaponSlot,wc.currentWeapon=0,part("HeldGun",15)
+        field.Prepare(actor,soldier,2.5)
+        assert(m.gunPaired==0 and m.gunUnverified==1 and not prompt.consumed,
+            "a vanishing generic prompt cannot prove removal of the real gun")
         for _,removed in ipairs({false,true}) do
             local item=request()
             -- Only the simulated host can change the held weapon or consume the drop.
@@ -1138,6 +1203,32 @@ do
         wc.currentWeapon.secondaryAmmo=5
         field.Prepare(actor,soldier,5.5)
         assert(m.autoGains==1 and not ammo.consumed and not ammo.owner and ammo.blocked<=7.5)
+        wc.currentWeaponSlot,wc.currentWeapon=7,nil
+        local blank=part(nil,0)
+        blank.data=typed("SoldierWeaponData",{WeaponClass="wcUnarmed",WeaponFiring={PrimaryFire={Shot={}}}})
+        parts[1],parts[2]=blank,{data=typed("SoldierWeaponData",{WeaponClass=39})}
+        field.Prepare(actor,soldier,7)
+        assert(not s.armed and s.inv.placeholders==2 and s.inv.unknown==0 and s.inv.firearms==0)
+        parts[1]={data=typed("SoldierWeaponData",{WeaponClass=0})}
+        field.Prepare(actor,soldier,8)
+        assert(not s.armed and s.inv.placeholders==1 and s.inv.unknown==1 and s.inv.firearms==0)
+        parts[1]={data=typed("SoldierWeaponData",{WeaponClass=18})}
+        field.Prepare(actor,soldier,9)
+        assert(not s.armed and s.inv.firearms==1 and s.inv.rounds==0 and index.Need(s)=="ammo")
+        parts[1].secondaryAmmo=12
+        field.Prepare(actor,soldier,10)
+        assert(s.armed and s.inv.wanted==0 and m.gunGains==1,"a later read never credits a different pickup")
+        parts[1]=blank
+        wc.currentWeaponSlot,wc.currentWeapon=0,{data=typed("SoldierWeaponData",{WeaponClass=27}),primaryAmmo=1}
+        field.Prepare(actor,soldier,11)
+        assert(not s.armed and s.inv.firearms==0,"a knife cannot replace a published placeholder")
+        wc.currentWeapon={data=typed("SoldierWeaponData",{WeaponClass="WeaponClassEnum.wcSmg"})}
+        field.Prepare(actor,soldier,12)
+        assert(s.inv.handOnly and s.inv.firearms==1 and not s.armed and index.Need(s)=="ammo")
+        wc.currentWeapon.primaryAmmo=12
+        field.Prepare(actor,soldier,13)
+        assert(s.armed and s.inv.rounds==12 and s.inv.wanted==0 and m.gunGains==1)
+        print("PASS numeric and named blank slots, default calibre and empty gun without projectile metadata")
         print("PASS explicit held slot, delayed removal, unverified gain and partially consumed ammunition")
         index.Reset()
     end

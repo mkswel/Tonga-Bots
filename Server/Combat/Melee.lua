@@ -369,9 +369,8 @@ function Melee.TryAttack(bot, combat, action, soldier, target, aim, live)
     return true
 end
 
--- Firestorm infantry start with the Dakar melee slot and must never fall back
--- to a rifle or gadget. This path allows the native melee input even when the
--- current weapon component reports slot 7 or no firearm ammo object.
+-- A melee action owns its input for the duration of the swing. It does
+-- not determine which weapons the soldier can carry or pick up.
 function Melee.TryFirestormAttack(bot, combat, action, soldier, target, aim, live)
     if target and bot.player and (target.team == bot.player.teamId or target.id == bot.player.id) then
         return false

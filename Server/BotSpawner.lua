@@ -214,6 +214,7 @@ local BotSpawner = {}
 
 local DAKAR_SOLDIER = "Gameplay/Characters/Soldiers/MP_Soldier_Dakar"
 local blueprintRejected = false
+local nextKitAt,kitCursor = 0,0
 
 -- Firestorm has a separate pre-round hangar. A bot PlayerManager slot is not a
 -- deployed player there, so use a loaded human's live soldier as the deployment
@@ -314,6 +315,7 @@ local basePoints, basePointCount = {}, -1 -- (noteBasePoints below)
 function BotSpawner.OnLevelLoaded()
     ServerRules.Reset()
     blueprintRejected=false
+    nextKitAt,kitCursor=0,0
     teamSides = {}
     pointsCache, spawnersCache = {}, {}
     basePoints, basePointCount = {}, -1
@@ -430,18 +432,33 @@ local function classesByNeed(player)
     return order
 end
 
+local function sameKit(player,plan)
+    local selected = player.selectedKit
+    if selected==plan.kit then return true end
+    -- selectedKit may be a generic DataContainer wrapper for the same asset.
+    if not selected or not selected:Is("VeniceSoldierCustomizationAsset") then return false end
+    local name = ServerRules.AssetName(VeniceSoldierCustomizationAsset(selected))
+    return name~="" and name==ServerRules.AssetName(plan.kit)
+end
+
 -- Selects a kit with a random look: a variant of the class the team needs most, else any class; once a team's side is
 -- known, the other side's kits are skipped (they're refused). True when one was accepted.
 function BotSpawner.SelectKit(bot)
-    bot.pendingLoadout = nil
+    local prepared=bot.pendingLoadout
+    bot.pendingLoadout=nil
     local rules = ServerRules.Get()
     if not rules then
         return false
     end
     local player = bot.player
+    local firestorm = isFirestormMode()
+    if firestorm and prepared and prepared.nativeDakar and prepared.preparedFor and prepared.preparedFor==player.teamId
+        and prepared.snapshot==rules and sameKit(player,prepared) then
+        bot.pendingLoadout=prepared
+        return true
+    end
     local kits = loadedKits()
     local side = teamSides[player.teamId]
-    local firestorm = isFirestormMode()
     -- Filter before class preference. Otherwise a conventional kit for the
     -- preferred class can win over a loaded Dakar kit for another class.
     if firestorm then
@@ -486,6 +503,24 @@ function BotSpawner.SelectKit(bot)
     end
     Log.Limited("no kit", string.format("%s: no kit of team %d accepted (%d kits loaded)", bot.name, player.teamId, #kits))
     return false
+end
+
+-- Native flight seats may be assigned before a human deploys. Select a
+-- legal class while still in warmup without creating a soldier or changing
+-- the roster. The ordinary deployment rechecks team, kit and applied rules.
+function BotSpawner.PrepareDakarKit(bots,now)
+    if now<nextKitAt or #bots==0 or not isFirestormMode() then return end
+    nextKitAt=now+0.35
+    for _=1,#bots do
+        kitCursor=kitCursor%#bots+1
+        local bot=bots[kitCursor]
+        local p=bot.player
+        if p and p.isValid and p.isPersistenceReady and p.isInGame and not p.inVehicle
+            and not p.soldier and not bot.pendingLoadout and p.teamId and p.teamId>0 then
+            if BotSpawner.SelectKit(bot) then bot.pendingLoadout.preparedFor=p.teamId end
+            return
+        end
+    end
 end
 
 -- readSpawnPoints: the game's spawn spots teamId may use, per HQ or held, in-play flag: { name, hq, spots, spawner,
@@ -1541,18 +1576,29 @@ function BotSpawner.SpawnSteps(bot, hangar)
 end
 
 function BotSpawner.FinishBoarding(bot, soldier)
-    Loadout.Apply(bot, soldier, bot.pendingLoadout)
+    local plan=bot.pendingLoadout
     bot.pendingLoadout = nil
+    if plan.preparedFor then
+        -- A native seat can skip SelectKit entirely. Never apply a stale
+        -- preselection to a different soldier or switch kits while seated.
+        if plan.preparedFor~=bot.player.teamId or not sameKit(bot.player,plan) then return end
+        local rules=ServerRules.Get()
+        if not ServerRules.KitAllowed(rules,plan.class) then return end
+        if rules~=plan.snapshot then
+            plan=Loadout.Build(plan.kit,plan.class,true,rules)
+            if not plan or not plan.nativeDakar then return end
+            plan.preparedFor=bot.player.teamId
+        end
+    end
+    Loadout.Apply(bot, soldier, plan)
 end
 
--- Some Dakar transports expose their live transform without a boardable
--- passenger entity. Release a waiting participant at the aircraft only.
+-- A native seat can disappear without publishing a soldier. Use only
+-- sampled terrain along this flight or the measured aircraft position.
 function BotSpawner.DropFromFlight(bot, route, landing)
     local player = bot.player
     local existing = player.soldier
-    local routeT = route and route.t
-    if type(routeT) ~= "number" or routeT <= 0 or routeT >= 1 then routeT = 0.5 end
-    if not isFirestormMode() or not bot.dakar
+    if not route or not isFirestormMode() or not bot.dakar
         or (bot.dakar.state ~= "Waiting" and bot.dakar.state ~= "OnPlane")
         or (existing and existing.isValid ~= false and existing.isAlive ~= false)
         or player.inVehicle then return false end
@@ -1564,43 +1610,34 @@ function BotSpawner.DropFromFlight(bot, route, landing)
     local lateral = ((player.id % 7) - 3) * 1.5
     local base = type(landing)=="table" and landing.trans or landing
     local candidates = {}
-    local function deep(position)
-        local ok, result = pcall(function() return Water and Water.IsDeep and Water.IsDeep(position) end)
-        return ok and result == true
-    end
-    local function outside(position)
-        local ok, result = pcall(function() return Game:IsOutsideCombatArea(position, player.teamId) end)
-        return ok and result == true
+    local function addGround(point)
+        -- IsDeep exempts underground cellars. A new drop must also reject
+        -- the seabed below that depth and any point outside the play area.
+        local surface=Water and Water.Surface and Water.Surface(point)
+        if (surface and surface>point.y+0.35) or (Water and Water.IsDeep and Water.IsDeep(point))
+            or Game:IsOutsideCombatArea(point,player.teamId) then return end
+        table.insert(candidates,point+vector.create(0,0.15,0))
     end
     if base and base.x and base.y and base.z then
-        table.insert(candidates, vector.create(base.x + route.dz*lateral, base.y + 0.15, base.z - route.dx*lateral))
-        table.insert(candidates, vector.create(base.x, base.y + 0.15, base.z))
-        -- A lateral offset can cross a shoreline even when the sampled centre
-        -- is dry. Snap close candidates and keep the original sample as a
-        -- final fallback instead of converting a valid release into a death.
-        local snapped = NavMesh and NavMesh:IsAvailable() and NavMesh:Snap(candidates[1])
-        if snapped and (snapped.x-candidates[1].x)^2 + (snapped.z-candidates[1].z)^2 <= 4.5^2
-            and not deep(snapped) then
-            table.insert(candidates, 1, vector.create(snapped.x, snapped.y + 0.15, snapped.z))
+        local offset=base+vector.create(route.dz*lateral,0,-route.dx*lateral)
+        local snapped=NavMesh and NavMesh:IsAvailable() and NavMesh:Snap(offset)
+        if snapped and (snapped.x-offset.x)^2+(snapped.z-offset.z)^2<=4.5^2
+            and math.abs(snapped.y-base.y)<=1.5 then
+            addGround(snapped)
         end
+        addGround(base)
+        if route.ground then addGround(route.ground) end
     else
         candidates[1] = vector.create(route.x + route.dz*lateral, route.y - 6, route.z - route.dx*lateral)
         if RaycastManager:RaycastHits(OBSTACLE_FLAGS, candidates[1], candidates[1] - vector.create(0, 65, 0), 0.98) ~= false then
             return false
         end
     end
-    if not BotSpawner.SelectKit(bot) then return false end
+    if #candidates==0 or not BotSpawner.SelectKit(bot) then return false end
     local blueprint = dakarBlueprint(bot.pendingLoadout)
-    local fallback = candidates[#candidates]
-    table.sort(candidates, function(a,b)
-        local ao, bo = outside(a), outside(b)
-        if ao ~= bo then return not ao end
-        local ad, bd = deep(a), deep(b)
-        if ad ~= bd then return not ad end
-        return false
-    end)
     for _,candidate in ipairs(candidates) do
-        if not deep(candidate) or candidate == fallback then
+        local body=player.soldier
+        if not player.inVehicle and (not body or body.isValid==false or body.isAlive==false) then
             local transform = {
                 trans = candidate, up = vector.create(0, 1, 0),
                 forward = vector.create(route.dx, 0, route.dz), right = vector.create(route.dz, 0, -route.dx),
@@ -1614,6 +1651,7 @@ function BotSpawner.DropFromFlight(bot, route, landing)
                 if spawned and result then
                     BotSpawner.FinishBoarding(bot, soldier)
                     bot:ResetLife()
+                    bot.dakar.groundSpawn=base and candidate or nil
                     return true
                 end
             end

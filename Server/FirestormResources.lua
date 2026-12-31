@@ -397,12 +397,12 @@ function Resources.Available(item, now)
         and item.seen >= item.scan.completed and (item.blocked or 0) <= now
 end
 
--- Sample a selected live position at most five times per second.
+-- Poll on approach, then revalidate once immediately before a button press.
 -- A fresh scan will re-index a drop which rolled into a different cell.
-function Resources.Refresh(item,now)
+function Resources.Refresh(item,now,beforeUse)
     if not Resources.Available(item,now) then return false end
     local source = item.source
-    if not source or now < (item.checkAt or 0) then return true end
+    if not source or (not beforeUse and now < (item.checkAt or 0)) then return true end
     item.checkAt = now+0.2
     if value(source,"isValid")==true and tostring(value(source,"uniqueId"))==item.identity
         and entityEnabled(source) then
@@ -634,7 +634,8 @@ function Resources.Reset()
         handoffs=0,looseBlocked=0,loosePresses=0,levelChecks=0,levelSeen=0,slotChanges=0,autoGains=0,
         looseChecks=0,looseSeen=0,gunNoList=0,gunNoSlots=0,gunNoChange=0,lootErrors=0,
         gunPaired=0,gunUnverified=0,gunStillThere=0,gunMissing=0,gunUntracked=0,gunHandOnly=0,taps=0,
-        aimRead=0,aimInCone=0,aimCentered=0,
+        aimRead=0,aimInCone=0,aimCentered=0,crouchUses=0,aimNoHand=0,aimUnavailable=0,
+        gunLoose=0,gunBlank=0,gunMelee=0,settleResets=0,movedBeforeUse=0,
         visualAssets=0,weaponAssets=0,ammoClasses=0,ammoTypes=0,interactionDistances=0,
         interactionAngles=0,interactionDurations=0}
     sites, cursor, nextRead, count, errors = {}, 0, 0, 0, 0
