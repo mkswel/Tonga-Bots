@@ -14,6 +14,14 @@ local world = { RaycastHits=no, Raycast=function(_, at)
 end }
 local env = setmetatable({ PlayerManager=pm, Game={IsOutsideCombatArea=no}, NavMesh=nav,
     RaycastManager=world, RayCastFlags=setmetatable({}, {__index=function() return 0 end}) }, {__index=getfenv()})
+env.SoldierWeaponUnlockAsset=function(value) return value end
+env.LootItemInteractionData=function(value) return value end
+local interactionEntityReads=0
+local function runtimeInteractionEntity(entity)
+    interactionEntityReads+=1
+    return entity.interactionEntity
+end
+env.InteractionEntity=runtimeInteractionEntity
 local index = setfenv(assert(loadstring(resources,"FirestormResources")),env)()
 env.require = function(name) assert(name=="FirestormResources") return index end
 local round = setfenv(assert(loadstring(source, "FirestormRound")), env)()
@@ -378,6 +386,11 @@ do
     assert(round.Search(mate,pos,5.1,water) and mate.dakar.site == lead.dakar.site)
     assert(round.Search(lead,tf(198,0).trans,5.5,water))
     assert(lead.dakar.site.at.x==80 and lead.dakar.site.rank==2)
+    local paused={player={id=9,teamId=4},dakar={heading=0,plan={dx=1,dz=0,recent={}},
+        search=vector.create(60,0,0),searchAt=100,checkedAt=0,leftToGoal=100,routeActive=false}}
+    assert(round.Search(paused,pos,10,water)==paused.dakar.search)
+    assert(paused.dakar.checkedAt==10 and paused.dakar.leftToGoal==60,
+        "a route paused for another action should rebase before stall detection")
     local previous = lead.dakar.search
     round.Update(10,bots,{},0)
     assert(round.Search(lead,tf(198,0).trans,10,water)~=previous)
@@ -415,6 +428,35 @@ do
     table.clear(loot)
     for tick=41,110 do index.Update(tick*0.1,0) end
     for _,item in pairs(taken) do assert(not index.Available(item,11)) end
+    index.Reset()
+    table.clear(loot)
+    env.InteractionEntity=runtimeInteractionEntity
+    local visualAsset={Name="test weapon visual",Is=function(_,name) return name=="SoldierWeaponUnlockAsset" end}
+    loot[1]={transform=tf(4,2),data={Is=no,LootType=0,VisualUnlockAsset=visualAsset}}
+    loot[2]={transform=tf(10,2),data={Is=no,LootType=4,WeaponClassForAmmo="Assault",
+        AmmoType="Rifle",AmmoPickupAmount=30},interactionEntity={data={DistanceToInteract=2.4,
+            MaxLookAtAngle=0.75,InteractionDuration=0.9}}}
+    for tick=0,40 do index.Update(tick*0.1,0) end
+    local waterCalls=0
+    local gatherer={}
+    local dry={IsDeep=function(point) waterCalls+=1 return point.x<6 end}
+    local dryItem=index.Nearby(gatherer,vector.create(0,10,0),4,function() return 0 end,yes,dry)
+    assert(dryItem and dryItem.at.x==10 and dryItem.kind=="ammo")
+    assert(dryItem.weaponClassForAmmo=="Assault" and dryItem.ammoType=="Rifle" and dryItem.ammoAmount==30)
+    assert(dryItem.distanceToInteract==2.4 and dryItem.maxLookAtAngle==0.75
+        and dryItem.interactionDuration==0.9 and dryItem.hold==0.9,
+        string.format("interaction metadata was %s/%s/%s/%s, wrappers=%d", tostring(dryItem.distanceToInteract),
+            tostring(dryItem.maxLookAtAngle), tostring(dryItem.interactionDuration), tostring(dryItem.hold), interactionEntityReads))
+    assert(interactionEntityReads>0,"loot interaction data should be read from its runtime interaction entity")
+    assert(index.Metrics().visualAssets>0 and index.Metrics().weaponAssets>0
+        and index.Metrics().ammoClasses>0 and index.Metrics().ammoTypes>0
+        and index.Metrics().interactionDistances>0 and index.Metrics().interactionAngles>0
+        and index.Metrics().interactionDurations>0)
+    local firstWaterCalls=waterCalls
+    assert(index.Nearby(gatherer,vector.create(0,10,0),5,function() return 0 end,yes,dry).at.x==10)
+    assert(waterCalls==firstWaterCalls,"deep-water classification should be cached across nearby scans")
+    env.InteractionEntity=identity
+    print("PASS nearby loot rejects cached deep-water positions before approach")
     local clients,served = {},{}
     for i=1,59 do clients[i]={} end
     local servedCount=0

@@ -629,8 +629,11 @@ function Round.Search(bot, feet, now, water)
     if s.rotating then return nil end
     s.heading = s.heading or math.atan2(s.plan.dz, s.plan.dx)
     local failed = bot.nav and bot.nav.failed or 0
+    local routeActive = s.routeActive
+    s.routeActive = nil
     s.seeking = s.site ~= nil
-    if s.site and (not Resources.Valid(s.site, now) or not Round.CanRoam(feet, s.site.at, now)) then
+    if s.site and (not Resources.Valid(s.site, now) or not Round.CanRoam(feet, s.site.at, now)
+        or Resources.IsDeep(s.site,now,water)) then
         abandon(s, now, false)
     elseif s.site and distance(feet, s.site.at) < 12 then
         abandon(s, now, true)
@@ -641,6 +644,11 @@ function Round.Search(bot, feet, now, water)
         approaching = left < 14
         if left < 4 or not Round.CanRoam(feet, s.search, now) then
             s.search, s.searchAt, s.retry = nil, now, 0
+        elseif routeActive == false then
+            -- Combat, revive, regroup and other field actions can temporarily
+            -- own movement. Rebase the search distance when the route resumes
+            -- so that another action's movement is not counted as a failed leg.
+            s.checkedAt, s.leftToGoal, s.searchFailed = now, left, failed
         elseif (now - s.checkedAt >= 4 or (failed > s.searchFailed and now-s.checkedAt >= 1.5))
             and left >= s.leftToGoal-2 then
             -- A failed global path still permits forward movement via local
@@ -661,7 +669,7 @@ function Round.Search(bot, feet, now, water)
         if now < (s.searchAt or 0) or (s.site and s.site.rank == 3)
             or not takeSlot(upgradeBudget,s,now) then return s.search end
         s.searchAt = now + 4 + bot.player.id%7*0.2
-        local site = Resources.Pick(s,feet,now,Round.CanRoam)
+        local site = Resources.Pick(s,feet,now,Round.CanRoam,water)
         if not site or (s.site and site.rank <= s.site.rank) then return s.search end
         s.upgrade = site
     end
@@ -672,7 +680,7 @@ function Round.Search(bot, feet, now, water)
     if not s.site or s.site.rank < 3 then
         local site = s.upgrade
         if not site or not Resources.Valid(site,now) or not Round.CanRoam(feet,site.at,now) then
-            site = Resources.Pick(s, feet, now, Round.CanRoam)
+            site = Resources.Pick(s, feet, now, Round.CanRoam,water)
         end
         if site and (not s.site or site.rank > s.site.rank) then
             s.site, s.search, s.retry, s.seeking = site, nil, 0, true
@@ -885,9 +893,10 @@ function Round.Report(now, bots, elapsed)
         local m = Resources.Metrics()
         log(string.format("Firestorm field: armed=%d moving=%d hold=%d approaching=%d details=%d unknown=%d attempts=%d gains=%d doors=%d heal=%d plate=%d recover=%d",
             armed,moving,held,approaching,m.details,m.unknown,m.attempts,m.confirmed,m.doors,m.heal,m.plate,m.recover))
-        log(string.format("Firestorm pickup: empty=%d gunReads=%d ammoReads=%d hints=%d suppressed=%d unplaced=%d gunTries=%d ammoTries=%d boxes=%d pressed=%d retries=%d noChange=%d gunGains=%d ammoGains=%d blocked=%d",
-            empty,m.gunReads,m.ammoReads,m.hints,m.suppressed,m.unplaced,m.gunTries,m.ammoTries,m.containerTries,
-            m.presses,m.retries,m.timeouts,m.gunGains,m.ammoGains,m.blocked))
+        log(string.format("Firestorm pickup: empty=%d gunReads=%d ammoReads=%d hints=%d suppressed=%d unplaced=%d visual=%d weaponAssets=%d ammoTypes=%d ammoClasses=%d rangeData=%d angleData=%d durationData=%d gunTries=%d ammoTries=%d boxes=%d pressed=%d retries=%d noChange=%d gunGains=%d ammoGains=%d blocked=%d",
+            empty,m.gunReads,m.ammoReads,m.hints,m.suppressed,m.unplaced,m.visualAssets,m.weaponAssets,m.ammoTypes,m.ammoClasses,
+            m.interactionDistances,m.interactionAngles,m.interactionDurations,
+            m.gunTries,m.ammoTries,m.containerTries,m.presses,m.retries,m.timeouts,m.gunGains,m.ammoGains,m.blocked))
     end
     table.clear(peaks)
     worst = 0

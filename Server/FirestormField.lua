@@ -103,6 +103,28 @@ local function inspect(bot, list, now)
     end
 end
 
+local function lootAimPoint(point)
+    -- Loot transforms sit on the ground. The native Dakar prompt tests the
+    -- camera ray against the item volume, so aiming at the transform origin
+    -- often hits the floor or the item's collision shell first.
+    return point + vector.create(0,0.55,0)
+end
+
+local function pickupDistance(item,retry)
+    local distance = item.distanceToInteract
+    if type(distance) == "number" and distance > 0 then
+        return math.clamp(distance*0.68,0.8,2.4)
+    end
+    return retry and 0.85 or 1.15
+end
+
+local function pickupFacing(item)
+    local angle = item.maxLookAtAngle
+    if type(angle) ~= "number" or angle <= 0 then return 0.975 end
+    local radians = angle > math.pi and math.rad(angle) or angle
+    return math.cos(math.clamp(radians,math.rad(5),math.rad(85)))
+end
+
 function Field.Prepare(bot,soldier,now)
     local s = bot.dakar
     s.precise,s.pickupHeld = false,false
@@ -209,7 +231,15 @@ end
 -- release the button between attempts and never assume touching grants loot.
 local function obstructed(s,feet,p,now)
     s.reachAt,s.checkedFeet = now+0.35,feet
-    s.obstructed = Perception.IsSightBlocked(feet+vector.create(0,1.5,0),p+vector.create(0,0.14,0))
+    -- The loot model is itself collidable. End the diagnostic ray short of
+    -- the interaction volume, as the native objective interactions do, or a
+    -- clear pickup is classified as a wall by the model's own collision.
+    local eye = feet+vector.create(0,1.5,0)
+    local aim = lootAimPoint(p)
+    local ray = aim-eye
+    local length = vector.magnitude(ray)
+    local endPoint = length>0.55 and eye+ray*((length-0.55)/length) or eye
+    s.obstructed = Perception.IsSightBlocked(eye,endPoint)
     if s.obstructed then Resources.Metrics().blocked += 1 end
     return s.obstructed
 end
@@ -217,17 +247,19 @@ end
 local function useNearby(bot,tf,now,dt,item,d,dy)
     local s,p,feet = bot.dakar,item.at,tf.trans
     local dx,dz = p.x-feet.x,p.z-feet.z
-    local f = tf.forward
-    local length = f and math.sqrt(f.x^2+f.z^2) or 0
-    local facing = length>0 and d>0.04 and (dx*f.x+dz*f.z)/(length*d) or 0
     local container = item.kind=="container"
     s.precise = true
     s.nearDeadline = s.nearDeadline or now+4
     bot.move.sprint,bot.move.prone,bot.wantCrouch = false,false,false
     Steering.Face(bot,tf,dx,dz,dt)
-    bot.steer.viewPitch = math.clamp(math.atan2(dy-1.48,math.max(0.15,d)),-1.4,0.75)
-    local desired = container and 1.35 or (s.retryApproach and 0.55 or 1.02)
-    if not s.sent and (d>desired or d<0.28 or facing<0.975) then
+    local viewYaw = bot.steer and bot.steer.viewYaw
+    local viewX = viewYaw and -math.sin(viewYaw) or 0
+    local viewZ = viewYaw and math.cos(viewYaw) or 0
+    local facing = d>0.04 and (dx*viewX+dz*viewZ)/d or 0
+    local aimY = p.y+0.55
+    bot.steer.viewPitch = math.clamp(math.atan2(aimY-feet.y-1.48,math.max(0.2,d)),-1.05,0.75)
+    local desired = container and 1.35 or pickupDistance(item,s.retryApproach)
+    if not s.sent and (d>desired or d<0.28 or facing<pickupFacing(item)) then
         s.alignedAt = nil
         if d<0.28 then
             bot.move.forward = -0.35
@@ -248,7 +280,7 @@ local function useNearby(bot,tf,now,dt,item,d,dy)
         startUse(s,item,now)
     end
     if s.pending and now<s.holdUntil then
-        if facing>=0.94 and d<=desired+0.25 then
+        if facing>=pickupFacing(item) and d<=desired+0.25 then
             bot.action.interact,s.pickupHeld = true,true
         else
             -- Never re-press on the spot after losing the aim lock.
@@ -262,7 +294,7 @@ local function pickup(bot,tf,now,dt)
     local s,feet = bot.dakar,tf.trans
     if not s.item and now>=s.fieldAt and not s.pending then
         s.fieldAt = now+0.55+bot.player.id%5*0.05
-        s.item = Resources.Nearby(s,feet,now,score,Round.CanRoam)
+        s.item = Resources.Nearby(s,feet,now,score,Round.CanRoam,Water)
         if s.item then
             s.resetNavigation, s.stallAt, s.itemAt = true,now,now
         end
@@ -323,7 +355,9 @@ local function pickup(bot,tf,now,dt)
         s.backOut,s.reachAt,s.approachAt,s.stallAt = nil,nil,nil,now
         s.resetNavigation = true
     end
-    local close = d<=3.25 and math.abs(dy)<1.45
+    local interactRange = type(item.distanceToInteract)=="number" and item.distanceToInteract>0
+        and math.clamp(item.distanceToInteract+0.35,3.25,5.0) or 3.25
+    local close = d<=interactRange and math.abs(dy)<1.45
     if close and (now>=(s.reachAt or 0) or (s.checkedFeet and flat(feet,s.checkedFeet)>0.65)) then
         obstructed(s,feet,p,now)
         if s.obstructed then s.entry = nil end
@@ -521,6 +555,13 @@ function Field.Progress(bot,feet,now,mode,branch)
         if s.sent or s.backOut then release(s,now,8) end
     end
     s.branch, s.walking = branch, math.abs(m.forward)+math.abs(m.strafe)>0.1
+    -- Round.Search owns progress and recovery for its resource route. Running
+    -- the generic stationary recovery here as well caused two planners to
+    -- reset the same route on overlapping timers.
+    if branch == "Firestorm resource" then
+        s.still,s.idleAt,s.recovery = nil,nil,0
+        return
+    end
     if s.rotating or mode=="owned" or a.fire or a.reload or a.throwGrenade
         or a.gadget1 or a.gadget2 or bot.passive or bot.order.kind=="stop" then
         s.still,s.idleAt = nil,nil

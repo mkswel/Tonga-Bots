@@ -539,7 +539,10 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     Perf.Stop("idleReport", tailStart)
     -- (What it did this tick, for Heat's DEFENSE report.)
     self.lastBranch, self.lastActivity = branch, self.objective and self.objective.activity
-    if formal then Field.Progress(self,feet,Clock.now,mode,branch) end
+    if formal then
+        self.dakar.routeActive = branch == "Firestorm resource"
+        Field.Progress(self,feet,Clock.now,mode,branch)
+    end
     Perf.Stop("movement", start) -- objectives, navigation and steering
     start = Perf.Start()
     Combat.AfterMovement(self, soldier, deltaTime)
