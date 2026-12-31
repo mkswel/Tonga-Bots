@@ -34,9 +34,10 @@ local testWindows = {Across=function()
     if not windowCandidate then return nil end
     return windowCandidate.wall,windowCandidate.dx,windowCandidate.dz,windowCandidate.key,windowCandidate.info
 end}
-local testSteering = {Face=noop}
+local testSteering = {Face=noop,LookAround=noop}
 local testWater = {IsDeep=no,Depth=function() return 0 end}
-local testPerception = {HealthFraction=function(health,maximum) return maximum>0 and health/maximum or 0 end}
+local testPerception = {HealthFraction=function(health,maximum) return maximum>0 and health/maximum or 0 end,
+    EyeHeight=function(pose) return pose==2 and 0.3 or pose==1 and 1.0 or 1.6 end}
 env.require = function(name)
     if name=="FirestormResources" then return index end
     if name=="FirestormRound" then return round end
@@ -57,7 +58,7 @@ field = setfenv(assert(loadstring(fieldSource,"FirestormField")),env)()
 do
     local feet = vector.create(0,0,0)
     local point = vector.create(0,0,4)
-    local bot = {steer={viewYaw=0,viewPitch=math.atan2(-0.93,4)}}
+    local bot = {steer={viewYaw=0,viewPitch=math.atan2(-1.45,4)}}
     assert(field.PickupAimAligned(bot,feet,point),"3D pickup aim should accept the centered item")
     bot.steer.viewYaw = math.rad(1.1)
     assert(not field.PickupAimAligned(bot,feet,point),"horizontal error beyond 1 degree must block interaction")
@@ -65,11 +66,15 @@ do
     bot.steer.viewPitch += math.rad(1.1)
     assert(not field.PickupAimAligned(bot,feet,point),"vertical error beyond 1 degree must block interaction")
     local raised = vector.create(0,1,4)
-    bot.steer.viewPitch = math.atan2(0.07,4)
+    bot.steer.viewPitch = math.atan2(-0.45,4)
     assert(field.PickupAimAligned(bot,feet,raised),"raised items must use their own 3D aim point")
     local right = vector.create(4,0,0)
-    bot.steer.viewYaw,bot.steer.viewPitch = -math.pi/2,math.atan2(-0.93,4)
+    bot.steer.viewYaw,bot.steer.viewPitch = -math.pi/2,math.atan2(-1.45,4)
     assert(field.PickupAimAligned(bot,feet,right),"pickup yaw sign must match the game's view convention")
+    bot.steer.viewPitch = math.atan2(-0.85,4)
+    assert(field.PickupAimAligned(bot,feet,right,1.0),"crouched eye height")
+    bot.steer.viewPitch = math.atan2(-0.15,4)
+    assert(field.PickupAimAligned(bot,feet,right,0.3),"prone eye height")
     assert(field.FleeProbability(1,false,8)<0.02 and field.FleeProbability(0.1,false,8)>0.20
         and field.FleeProbability(0.02,false,8)>0.85,"escape chance should rise sharply only near critical health")
     assert(field.WantsResourceSearch(false,0,0.9) and field.WantsResourceSearch(true,8,0.8)
@@ -259,8 +264,9 @@ for _,plan in ipairs(intervals) do
 end
 assert(quota==59)
 local drops, seen, previous = 0, {}, -1
-local spawner = {DropFromFlight=function(bot, path)
+local spawner = {DropFromFlight=function(bot, path, landing)
     assert(not seen[bot] and path.y == 500 and path.t > 0 and path.t < 1)
+    assert(landing and type(landing.y) == "number", "drop fallback must receive a validated ground point")
     assert(time >= 20 and time <= 50 and time - previous >= 0.079)
     drops += 1
     previous, seen[bot], bot.player.soldier = time, true, {}
@@ -467,7 +473,7 @@ do
         return {Next=function()
             visits += 1
             i += 1
-            return sets[kind][i]
+            return (sets[kind] or {})[i]
         end}
     end}
     env.CapturePointEntity, env.InteractionEntity = identity, identity
@@ -484,7 +490,7 @@ do
     end
     for i=1,5 do round.Update(4+i*0.2,bots,{},0) end
     local active,special,errors = index.Count(5)
-    assert(active==5 and special==3 and errors==0)
+    assert(active==5 and special==3 and errors==0,string.format("sites=%d special=%d errors=%d",active,special,errors))
     lead.dakar.state,lead.dakar.aimed,lead.dakar.knownCircle = "FreeFall",nil,nil
     lead.dakar.landing,lead.dakar.airResource,lead.dakar.airResourceAt = nil,nil,0
     round.Air(lead,{trans=vector.create(0,500,0)},5.4,0.1,{Face=noop},0,testWater)
@@ -532,8 +538,10 @@ do
     local taken = {}
     for i=1,59 do
         local state = {}
-        local selected = assert(index.Nearby(state,pos,4,function() return 0 end,yes))
-        assert(selected.kind=="weapon" and not taken[selected.id])
+        local selected = index.Nearby(state,pos,4,function() return 0 end,yes)
+        assert(selected, "loot selection failed at "..i)
+        assert(selected.kind=="weapon" and not taken[selected.id],
+            string.format("selection kind=%s id=%s duplicate=%s",tostring(selected.kind),tostring(selected.id),tostring(taken[selected.id])))
         taken[selected.id] = selected
     end
     table.clear(loot)
@@ -610,6 +618,22 @@ do
     local pistol=nearest()
     assert(pistol.kind=="sidearm" and pistol.hold==1.25 and nearest().kind=="vest" and not nearest())
     print("PASS explicit pickup hints, disabled/swap/suppressed filters, hold duration, invalid positions")
+    index.Reset()
+    sets.ServerInteractionEntity = {
+        {uniqueId=77,transform=tf(12,0),isEnabled=true,data={Is=yes,
+            InputAction=1573615674,UseWithinRadius=4.0,UseWithinAngle=360.0}},
+    }
+    sets.ServerDakarInteractionEntity,sets.ServerLootGroupEntity = {},{}
+    sets.ServerLootItemEntity,sets.ServerArmorVestLootItemEntity = {},{}
+    for tick=0,8 do index.Update(tick*0.1,0) end
+    local loose = index.Nearby({},pos,2,function(_,kind) return kind=="unknown" and 0 or nil end,yes)
+    assert(loose and loose.kind=="unknown" and loose.distanceToInteract==4.0,
+        "no-prompt interaction entities must expose an unknown pickup anchor")
+    assert(index.Metrics().interactionEntities>0,
+        "no-prompt interaction entities must be counted")
+    index.Disable(loose,2,1.75)
+    assert(not index.Available(loose,2), "consumed interaction anchors must be disabled immediately")
+    print("PASS no-prompt loose interaction anchors and immediate duplicate suppression")
     env.EntityManager = nil
     start(bots)
     lead.dakar.state = "Alive"
@@ -705,6 +729,32 @@ do
     print("PASS nonzero round clock, native exit, leader, retry and 50 s cutoff",calls[1],calls[#calls])
 end
 
+-- A server can acknowledge ExitVehicle one sample before it publishes the
+-- replacement soldier. That gap must use the bounded flight fallback instead
+-- of counting the bot as an airborne elimination.
+do
+    players, logs = {}, {}
+    local bot = unit(401,1)
+    round.Reset({bot},notice)
+    round.Warmup(true,{bot},0)
+    round.Warmup(false,{bot},0)
+    plane,stage,progress = 1,2,0.5
+    round.Update(21,{bot},{},0)
+    bot.dakar.state,bot.dakar.exitRequested = "OnPlane",20
+    bot.player.inVehicle,bot.player.vehicle,bot.player.soldier = false,nil,nil
+    local drops = 0
+    local spawner = {DropFromFlight=function(actor,route)
+        drops += 1
+        actor.player.soldier = {isAlive=true}
+        return true
+    end}
+    round.Observe(bot,nil,nil,21,spawner)
+    assert(drops==1 and bot.dakar.state=="FreeFall" and bot.dakar.inAir,
+        string.format("fallback drops=%d state=%s inAir=%s",drops,tostring(bot.dakar.state),tostring(bot.dakar.inAir)))
+    print("PASS delayed soldier publication uses a flight drop fallback")
+    plane = 0
+end
+
 -- Test actual sequential goals as all runners cross the edge. Positions
 -- advance at 5 m/s toward each accepted goal, with no engine physics.
 do
@@ -781,4 +831,104 @@ do
     round.Update(6,bots,{},0)
     assert(round.Goal(runner,at,6,bank)==paused)
     print("PASS stable-phase edge recovery and dry sideways step around deep water")
+end
+
+do
+    local opened,checks=0,0
+    local host=setmetatable({require=function(name)
+        if name=="Doors" then return {OpenAhead=function() opened+=1 return true end} end
+        if name=="../Clock" then return {now=1} end
+        return {}
+    end}, {__index=env})
+    local steering=setfenv(assert(loadstring(steeringSource,"Steering")),host)()
+    local b={dakar={precise=true,door=vector.create(2,0,0)},action={interact=true},
+        move={forward=0,strafe=0},steer={doorTimer=0,viewYaw=-1.2,viewPitch=-0.9},nav={goal=vector.create(1,0,0)}}
+    local tf={trans=vector.create(0,0,0),forward=vector.create(0,0,1),right=vector.create(1,0,0)}
+    steering.DoorStep(b,tf,0.1)
+    assert(opened==0 and b.steer.viewYaw==-1.2 and b.steer.viewPitch==-0.9)
+    b.dakar.precise,b.dakar.door,b.action.interact=false,nil,false
+    steering.DoorStep(b,tf,0.1)
+    assert(opened==0,"a stale nearby navigation goal must not open a door or level pickup aim")
+    b.dakar.door=vector.create(2,0,0)
+    steering.DoorStep(b,tf,0.1)
+    assert(opened==1,"an active selected door must open even when throttle is zero")
+    print("PASS actual DoorStep protects exact pickup view and retries a selected stationary door")
+end
+
+do
+    local function typed(kind,values)
+        values.Is=function(_,name) return name==kind end
+        return values
+    end
+    local boxData=typed("DakarInteractionEntityData",{Enabled=true,IsAvailable=true,
+        HoldInteractionTime=0,InteractionUsageConstraints={UseWithinRadius=2,UseWithinAngle=75}})
+    local box={uniqueId=900,transform={trans=vector.create(101,0.75,0)},data=boxData}
+    local gun={uniqueId=901,transform={trans=vector.create(102,0,0)},
+        data=typed("LootItemEntityData",{LootType=0,OverrideInteractionDuration=false,
+            InteractionDuration=0.7,InteractionRadius=2.5})}
+    local loose={}
+    env.ResourceManager={SearchForDataContainer=function(_,name)
+        return {Objects=name:find("SecureCrate",1,true) and {boxData} or {}}
+    end}
+    env.DakarInteractionEntityData=function(data) return data end
+    env.EntityManager={GetIterator=function(_,kind)
+        local set=kind=="ServerDakarInteractionEntity" and {box} or kind=="ServerLootItemEntity" and loose or {}
+        local i=0
+        return {Next=function() i+=1 return set[i] end}
+    end}
+    index.Reset()
+    for tick=0,12 do index.Update(tick*0.1,0) end
+    local selected=assert(index.Nearby({},vector.create(100,0,0),1.3,function() return 0 end,yes))
+    assert(selected.kind=="container" and selected.hold==nil and selected.distanceToInteract==2
+        and selected.maxLookAtAngle==75 and selected.aimAt==box.transform.trans,
+        "empty-SID stock crate must use its prefab data and interaction transform")
+    assert(not index.ContainerOpened(selected,1,2),"elapsed input must never count as an opened crate")
+    box.isEnabled=false
+    for tick=13,78 do index.Update(tick*0.1,0) end
+    assert(not index.ContainerOpened(selected,1,7.8),"disabled interaction without loot is not proof")
+    loose[1]=gun
+    for tick=79,145 do index.Update(tick*0.1,0) end
+    assert(index.ContainerOpened(selected,1,14.5),"disabled crate with new nearby loot confirms opening")
+    local pickup=assert(index.Nearby({},vector.create(101,0,0),14.5,function(_,kind) return kind=="weapon" and 0 end,yes))
+    assert(pickup.hold==0.7 and pickup.distanceToInteract==2.5,"boolean override is not a duration and inherited interaction radius must be read")
+    env.ResourceManager=nil
+    print("PASS empty-SID crate discovery, native constraints, observable opening and boolean duration metadata")
+end
+
+do
+    local point={uniqueId=600,isEnabled=true,isLocked=false,isCaptureEnabled=true,isControlled=false,
+        radius=5,team=0,playersInside={},transform={trans=vector.create(100,0,0)}}
+    env.CapturePointEntity=function(entity) return entity end
+    env.EntityManager={GetIterator=function(_,kind)
+        local taken=false
+        return {Next=function() if kind=="ServerCapturePointEntity" and not taken then taken=true return point end end}
+    end}
+    local b=unit(101,1)
+    start({b})
+    for tick=0,14 do index.Update(tick*0.1,0) end
+    local feet=vector.create(92,0,0)
+    b.dakar.site=assert(index.Pick(b.dakar,feet,1.5,yes,testWater))
+    b.dakar.state="Alive"
+    round.Search(b,feet,1.5,testWater)
+    assert(not b.dakar.captureHold and b.dakar.site,"eight metres away is outside a five-metre supply zone")
+    feet=vector.create(100,0,0)
+    assert(not round.Search(b,feet,1.6,testWater) and b.dakar.captureHold)
+    local initial=b.dakar.captureStrength
+    for tick=1,60 do round.Search(b,feet,1.6+tick*0.1,testWater) end
+    assert(b.dakar.captureStrength>initial and b.dakar.site,"uncontested occupancy must strengthen commitment")
+    b.dakar.site.captureProgress=0.6
+    round.Search(b,feet,7.7,testWater)
+    local stronger=b.dakar.captureStrength
+    round.Search(b,feet,7.8,testWater)
+    assert(stronger>=0.95 and b.dakar.captureStrength==stronger,"unchanged capture progress must not erase commitment")
+    round.Search(b,vector.create(107,0,0),7.9,testWater)
+    assert(not b.dakar.captureHold,"combat displacement outside the zone must clear stationary hold")
+    point.isControlled,point.isCaptureEnabled,point.team=true,false,1
+    for tick=80,145 do index.Update(tick*0.1,0) end
+    local site=b.dakar.site
+    assert(site.controlled and site.captureEnabled==false,"false completion fields must replace previous true values")
+    round.Search(b,feet,14.5,testWater)
+    assert(not b.dakar.site and not b.dakar.captureHold and b.dakar.plan.recent[site.key]>14.5)
+    env.EntityManager=nil
+    print("PASS capture radius, persistent progress commitment, displacement and native completion")
 end

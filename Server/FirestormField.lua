@@ -44,6 +44,18 @@ local function weaponName(w)
     return d and (d.Name or d.name) or w.name
 end
 
+local function inventorySignature(bot, list)
+    local parts = {}
+    for slot=0,8 do
+        if slot~=7 then
+            local w = list and list[slot+1]
+            local name = w and ((bot.loadoutNames and bot.loadoutNames[slot]) or "?") or "-"
+            parts[#parts+1] = string.format("%d:%s",slot,tostring(name))
+        end
+    end
+    return table.concat(parts,"|")
+end
+
 local function inspect(bot, list, now)
     local s = bot.dakar
     local inv = s.inv
@@ -81,48 +93,70 @@ local function inspect(bot, list, now)
             elseif slot==2 or slot==5 then inv.gadget += n end
         end
     end
-    inv.total,inv.firearms = total,firearms
+    inv.total,inv.rounds,inv.firearms = total,total,firearms
+    inv.signature = inventorySignature(bot,list)
     if inv.ammoAtPickup and inv.rounds<inv.ammoAtPickup then inv.ammoAtPickup=nil end
     local attempt = s.pending
     if attempt then
         local newGun = firearms>attempt.firearms
         local moreAmmo = inv.rounds>attempt.rounds
-        if attempt.pressed and (newGun or moreAmmo or total>attempt.total) then
+        local weaponAttempt = attempt.item.kind=="weapon" or attempt.item.kind=="sidearm"
+        local changedWeapon = weaponAttempt and firearms>0 and attempt.signature ~= nil and inv.signature ~= attempt.signature
+        local changedGear = (inv.plate~=nil and attempt.plate==nil) or (inv.medicine~=nil and attempt.medicine==nil)
+            or inv.gadget > (attempt.gadget or 0) or inv.throwable > (attempt.throwable or 0)
+        local openedContainer = attempt.item.kind=="container" and attempt.pressed
+            and Resources.ContainerOpened(attempt.item,attempt.started,now)
+        if attempt.pressed and (newGun or moreAmmo or total>attempt.total or changedWeapon or changedGear or openedContainer) then
             local m = Resources.Metrics()
             m.confirmed += 1
             if newGun then m.gunGains += 1 end
             if moreAmmo then m.ammoGains += 1 end
             local kind = attempt.item.kind
+            if kind=="container" then m.containerGains = (m.containerGains or 0) + 1 end
             attempt.item.blocked = now+65
+            Resources.Disable(attempt.item,now,1.75)
             s.cool[kind] = now+45
             if kind=="armor" then s.plateUntil = now+12 end
             if kind=="ammo" and moreAmmo then inv.ammoAtPickup = inv.rounds end
             if kind=="vest" or kind=="backpack" then s.cool[kind] = math.huge end
             s.pending = nil
         elseif now>=attempt.untilAt then
-            if attempt.pressed then Resources.Metrics().timeouts += 1 end
+            if attempt.pressed then
+                Resources.Metrics().timeouts += 1
+                -- After the closer retry, stop selecting the same unanswered
+                -- entity for the rest of the current match. A respawned item
+                -- has a new identity and is indexed independently.
+                attempt.item.failedUses = (attempt.item.failedUses or 0) + 1
+                -- The first timeout is followed by the built-in step-back
+                -- retry. Blocking it here would cancel that retry before it
+                -- can move. Only the second unanswered hold is suppressed.
+                if attempt.retry then
+                    attempt.item.blocked = now + 300
+                    Resources.Disable(attempt.item,now,1.25)
+                end
+            end
             s.pending = nil
         end
     end
 end
 
-local function lootAimPoint(point)
-    -- Loot transforms sit on the ground. The native Dakar prompt tests the
-    -- camera ray against the item volume, so aiming at the transform origin
-    -- often hits the floor or the item's collision shell first.
-    return point + vector.create(0,0.55,0)
+local function lootAimPoint(point,item)
+    -- Prefer the explicit use point. Loose pickups use a small height above
+    -- their ground transform to avoid aiming through the supporting floor.
+    return item and item.aimAt or point + vector.create(0,0.15,0)
 end
 
 local function pickupDistance(item,retry)
     local distance = item.distanceToInteract
     if type(distance) == "number" and distance > 0 then
         -- Use a small inward margin while staying inside the native radius.
-        -- Do not over-close. Several BFV loot interactions reject a soldier
-        -- that is inside the model even though the prompt is visible.
-        return math.clamp(distance-0.35,1.25,2.4)
+        -- Firestorm loose loot commonly exposes a four metre interaction
+        -- radius. Capping the approach at 2.4 m put the soldier inside the
+        -- pickup mesh on some weapons, where the prompt is no longer valid.
+        return math.clamp(distance-0.35,1.25,4.0)
     end
-    -- When a map build hides its interaction metadata, start at a normal
-    -- pickup distance and retry from a closer ring after a missed edge.
+    -- If the runtime hides that field, keep the original close ring and let
+    -- the explicit interaction entity provide the wider four metre range.
     return retry and 1.25 or 1.75
 end
 
@@ -136,16 +170,21 @@ end
 -- Pickup input is sent only while the complete 3D view ray is centered on
 -- the loot's interaction point. The interaction angle supplied by the game
 -- can be wider than this alignment gate, so no random aiming error is used.
-function Field.PickupAimAligned(bot,feet,point)
+function Field.PickupAimAligned(bot,feet,point,eyeHeight,item)
+    local metrics = Resources.Metrics()
+    if metrics then metrics.aimChecks = (metrics.aimChecks or 0) + 1 end
     local steer = bot and bot.steer
     if not steer or type(steer.viewYaw)~="number" or type(steer.viewPitch)~="number" then return false end
-    local aim = lootAimPoint(point)
-    local dx,dy,dz = aim.x-feet.x,aim.y-feet.y-1.48,aim.z-feet.z
+    local aim = lootAimPoint(point,item)
+    eyeHeight = eyeHeight or (bot.dakar and bot.dakar.eyeHeight) or 1.6
+    local dx,dy,dz = aim.x-feet.x,aim.y-feet.y-eyeHeight,aim.z-feet.z
     local length = math.sqrt(dx*dx+dy*dy+dz*dz)
     if length<1e-3 then return true end
     local cp = math.cos(steer.viewPitch)
     local vx,vy,vz = -math.sin(steer.viewYaw)*cp,math.sin(steer.viewPitch),math.cos(steer.viewYaw)*cp
-    return (vx*dx+vy*dy+vz*dz)/length >= PICKUP_AIM_COS
+    local aligned = (vx*dx+vy*dy+vz*dz)/length >= PICKUP_AIM_COS
+    if aligned and metrics then metrics.aimPasses = (metrics.aimPasses or 0) + 1 end
+    return aligned
 end
 
 function Field.FleeProbability(health,hurt,distance)
@@ -155,8 +194,8 @@ function Field.FleeProbability(health,hurt,distance)
     return math.clamp(chance,0.015,0.98)
 end
 
-function Field.WantsResourceSearch(armed,rounds,health)
-    return (not armed or rounds<18) and health>=0.65
+function Field.WantsResourceSearch(armed,rounds,health,plate,medicine)
+    return health>=0.65 and (not armed or rounds<18 or plate==false or medicine==false)
 end
 
 local function threatKey(target,lastSeen)
@@ -181,11 +220,12 @@ function Field.Prepare(bot,soldier,now)
     local s = bot.dakar
     s.precise,s.pickupHeld = false,false
     if not s.inv then
-        s.inv,s.cool = {nextRead=0,data={},checked={},bullet={}},{}
+        s.inv,s.cool = {nextRead=0,data={},checked={},bullet={},signature=nil},{}
         s.fieldAt = now+bot.player.id%11*0.035
     end
     local inv = s.inv
     inv.health = Perception.HealthFraction(soldier.health,soldier.maxHealth)
+    s.eyeHeight = Perception.EyeHeight(soldier.pose or 0)
     -- The native weapons list can allocate. Poll it slowly while searching.
     -- Recheck on firing/selection and pending pickup transitions.
     local wc = soldier.weaponsComponent
@@ -293,11 +333,15 @@ end
 local function startUse(s,item,now)
     local inv,m = s.inv,Resources.Metrics()
     local minimum = s.retryApproach and 1.25 or 0.55
-    local duration = item.kind=="container" and 3.5 or math.max(minimum,(item.hold or 0)+0.18)
+    local duration = math.max(minimum,(item.hold or (item.kind=="container" and 3.5 or 0))+0.18)
     s.sent,s.holdUntil = true,now+duration
     s.pending = {item=item,total=inv.total,firearms=inv.firearms,rounds=inv.rounds,
-        untilAt=s.holdUntil+0.55}
+        signature=inv.signature,plate=inv.plate,medicine=inv.medicine,
+        gadget=inv.gadget,throwable=inv.throwable,started=now,
+        retry=s.retryApproach == true,
+        untilAt=s.holdUntil+(item.kind=="container" and 8 or 0.75)}
     m.attempts += 1
+    m.inputReady += 1
     if item.kind=="weapon" or item.kind=="sidearm" then m.gunTries += 1
     elseif item.kind=="ammo" then m.ammoTries += 1
     elseif item.kind=="container" then m.containerTries += 1 end
@@ -313,8 +357,8 @@ local function obstructed(s,feet,p,now)
     -- The loot model is itself collidable. End the diagnostic ray short of
     -- the interaction volume, as the native objective interactions do, or a
     -- clear pickup is classified as a wall by the model's own collision.
-    local eye = feet+vector.create(0,1.5,0)
-    local aim = lootAimPoint(p)
+    local eye = feet+vector.create(0,s.eyeHeight or 1.6,0)
+    local aim = lootAimPoint(p,s.item)
     local ray = aim-eye
     local length = vector.magnitude(ray)
     local endPoint = length>0.55 and eye+ray*((length-0.55)/length) or eye
@@ -335,10 +379,16 @@ local function useNearby(bot,tf,now,dt,item,d,dy)
     local viewX = viewYaw and -math.sin(viewYaw) or 0
     local viewZ = viewYaw and math.cos(viewYaw) or 0
     local facing = d>0.04 and (dx*viewX+dz*viewZ)/d or 0
-    local aimY = p.y+0.55
-    bot.steer.viewPitch = math.clamp(math.atan2(aimY-feet.y-1.48,math.max(0.2,d)),-1.05,0.75)
-    local aimed = Field.PickupAimAligned(bot,feet,p)
-    local desired = container and 1.35 or pickupDistance(item,s.retryApproach)
+    local aim = lootAimPoint(p,item)
+    local eyeHeight = s.eyeHeight or 1.6
+    local ax,az = aim.x-feet.x,aim.z-feet.z
+    -- Commit the exact ray without the combat controller's dispersion.
+    bot.steer.viewYaw = (-math.atan2(ax,az))%(2*math.pi)
+    bot.steer.viewPitch = math.clamp(math.atan2(aim.y-feet.y-eyeHeight,math.max(0.02,math.sqrt(ax*ax+az*az))),-1.5,1.5)
+    facing = d>0.04 and 1 or 0
+    local aimed = Field.PickupAimAligned(bot,feet,p,eyeHeight,item)
+    local desired = pickupDistance(item,s.retryApproach)
+    if container then desired=math.min(desired,1.35) end
     if not s.sent and (d>desired or d<0.28 or facing<pickupFacing(item) or not aimed) then
         s.alignedAt = nil
         if d<0.28 then
@@ -382,7 +432,7 @@ local function pickup(bot,tf,now,dt)
     local item = s.item
     if not item then return end
     local p = item.at
-    if item.owner~=s or not Resources.Available(item,now) or now-s.itemAt>16
+    if item.owner~=s or not Resources.Available(item,now) or now-s.itemAt>math.max(16,(item.hold or 0)+12)
         or not Round.CanRoam(feet,p,now) then
         release(s,now,8)
         return
@@ -439,7 +489,19 @@ local function pickup(bot,tf,now,dt)
         and math.clamp(item.distanceToInteract+0.35,3.25,5.0) or 3.25
     local close = d<=interactRange and math.abs(dy)<1.45
     if close and (now>=(s.reachAt or 0) or (s.checkedFeet and flat(feet,s.checkedFeet)>0.65)) then
-        obstructed(s,feet,p,now)
+        -- Loose loot has a collision shell and a low interaction point. A
+        -- detail-mesh ray to it frequently hits the item or its floor before
+        -- the prompt volume, even with a perfectly centered crosshair. The
+        -- authoritative aim gate below is the interaction test for loose
+        -- pickups. Keep the occlusion probe for containers and indoor
+        -- interactions where a wall is a meaningful rejection.
+        if item.kind=="container" then
+            obstructed(s,feet,p,now)
+        else
+            s.obstructed = false
+            s.checkedFeet = feet
+            s.reachAt = now + 0.35
+        end
         if s.obstructed then s.entry = nil end
         if d>=2.15 and not s.obstructed and canGo(bot,feet,feet,now) then s.entry=feet end
     end
@@ -591,18 +653,35 @@ function Field.Decide(bot,soldier,tf,alive,target,now,dt,owner)
     elseif not target and not hurt then
         s.fleeDecisionKey,s.fleeDecision = nil,nil
     end
+    -- A Firestorm supply point remains a live objective until the native
+    -- capture state reports completion. Hold the bot in the zone while calm
+    -- and healthy, while combat and critical retreat still take precedence.
+    local commitment = s.captureStrength or 0.35
+    if s.captureHold and (not target or distance>24-commitment*12)
+        and (not hurt or (commitment>=0.75 and s.inv.health>=0.65)) and s.inv.health>=0.3 then
+        bot.move.forward,bot.move.strafe,bot.move.sprint = 0,0,false
+        Steering.LookAround(bot,tf,0.18,dt)
+        return "owned","Firestorm capture hold"
+    end
     if (target or hurt) and s.use then s.use = nil end
     if not target and not hurt and not s.usingAt and sustain(bot,soldier,now) then
         return "owned","Firestorm treatment"
     end
-    if Field.WantsResourceSearch(s.armed,s.inv.rounds,s.inv.health) then
+    local mustSearch = Field.WantsResourceSearch(s.armed,s.inv.rounds,s.inv.health,s.inv.plate,s.inv.medicine)
+    local suppliesLow = s.inv.plate==nil or s.inv.medicine==nil
+    local anchor = formation(bot,alive,feet,now)
+    if anchor and not s.item and (not s.armed or distance>25) then
+        return "navigate",anchor,true
+    end
+    if mustSearch then
         local mode,p,sprint = pickup(bot,tf,now,dt)
         if mode then return mode,p,sprint end
         return "order"
     end
-    local anchor = formation(bot,alive,feet,now)
-    if anchor and (not s.armed or distance>25) then
-        return "navigate",anchor,true
+    if s.inv.health>=0.65 and suppliesLow and not hurt and (not target or distance>35) then
+        local mode,p,sprint = pickup(bot,tf,now,dt)
+        if mode then return mode,p,sprint end
+        return "order"
     end
     if s.armed and target then
         local wc = soldier.weaponsComponent
@@ -639,6 +718,7 @@ function Field.Cancel(bot,now)
     if s.item then release(s,now) end
     s.pending = nil
     s.use,s.hunt,s.follow,s.still,s.idleAt = nil,nil,nil,nil,nil
+    s.captureHold,s.captureSiteKey,s.captureStrength,s.captureAt = nil,nil,nil,nil
 end
 
 -- Distinguish actual movement, combat stalls and legitimate use/revive

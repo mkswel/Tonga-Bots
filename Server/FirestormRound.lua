@@ -65,7 +65,7 @@ function Round.Reset(bots, notice, over)
     priority, roundAt = nil, nil
     searchBudget, rotationBudget, upgradeBudget = budget(0.025), budget(0.02), budget(0.05)
     localBudget = budget(0.02)
-    stats = { shore=0, assignments=0, visits=0, detours=0, boarded=0, refused=0, attempts=0, exits=0, jumps=0, drops=0, landed=0,
+    stats = { shore=0, assignments=0, visits=0, detours=0, boarded=0, refused=0, attempts=0, exits=0, jumps=0, drops=0, dropRetries=0, dropFailures=0, landed=0,
         safe=0, blocked=0, sea=0, invalidArea=0, nativeExits=0, waterLandings=0, airResources=0, airLosses=0, missing=0, airRays=0, failedPath=0, offMesh=0, outside=0, wet=0,
         chutes=0, eliminated=0, snaps=0, misses=0, reads=0, stalled=0 }
     if notice then transition(over and "RoundOver" or "Loading") end
@@ -88,7 +88,7 @@ local function lock(bots, now)
         if not plan then
             local angle = math.random() * math.pi * 2
             plan = { order = 0, turn = (math.random()-0.5)*1.9,
-                dx = math.cos(angle), dz = math.sin(angle) }
+                dx = math.cos(angle), dz = math.sin(angle), recent = {} }
             plans[player.teamId] = plan
             table.insert(groups, plan)
         end
@@ -225,6 +225,7 @@ local function sampleAircraft(id, at, now)
         track.last, track.check, track.ground, track.ahead = at, now + 0.4, nil, nil
         nextTerrain = now + 0.06
         if step >= 1 and step < 300 and at.y > 0 then
+            track.dx, track.dz = delta.x / step, delta.z / step
             track.ground = landBelow(at)
             if track.ground then track.ahead = landBelow(at + delta * (110/step)) end
         end
@@ -277,6 +278,23 @@ local function jumpDue(s, now, team, vehicle)
     end
     s.inland = track.ahead - track.ground
     s.landing, s.floor = track.ahead, math.max(track.ground.y, track.ahead.y)
+    -- Keep a per-bot release route. The global `route` is derived from the
+    -- native Firestorm telemetry and is absent on builds that only expose the
+    -- aircraft transform. A successful ExitVehicle must still have a bounded
+    -- ground fallback in that case.
+    local routeT = route and route.t
+    if type(routeT) ~= "number" or routeT <= 0 or routeT >= 1 then routeT = 0.5 end
+    s.dropRoute = {
+        -- ReadFirestorm publishes -1 while native flight progress is
+        -- unavailable. That diagnostic value cannot be passed to the drop
+        -- fallback, which deliberately rejects out-of-range progress.
+        t = routeT,
+        x = (vehicle and vehicle.transform and vehicle.transform.trans and vehicle.transform.trans.x) or (route and route.x) or 0,
+        y = (vehicle and vehicle.transform and vehicle.transform.trans and vehicle.transform.trans.y) or (route and route.y) or 700,
+        z = (vehicle and vehicle.transform and vehicle.transform.trans and vehicle.transform.trans.z) or (route and route.z) or 0,
+        dx = track.dx or (route and route.dx) or s.plan.dx,
+        dz = track.dz or (route and route.dz) or s.plan.dz,
+    }
     return plan.jump and now >= plan.jump + s.offset
 end
 
@@ -329,7 +347,10 @@ end
 
 function Round.Update(now, bots, vehicles, pressure)
     load = pressure
-    if locked and hasGround then
+    -- Loot entities are available while the aircraft is in flight on most
+    -- Firestorm builds. Warm the shared index before the first landing so
+    -- later jumpers can choose a dry resource destination as well.
+    if locked and phase ~= "Warmup" and phase ~= "RoundOver" then
         local scan = os.clock()
         Resources.Update(now, pressure)
         peak("resources", scan)
@@ -425,15 +446,44 @@ function Round.Observe(bot, soldier, body, now, spawner, manDown)
                     end
                     stats.exits += 1
                     recordExit(now)
+                    s.exitRequested = now
                 end
                 peak("exit", started)
             end
             return
         elseif s.state == "OnPlane" then
             if not p.inVehicle then
-                if not s.requested then stats.nativeExits += 1 end
-                falling(s, now)
-                s.departed = true
+                -- Some BFV builds acknowledge ExitVehicle before publishing
+                -- the replacement soldier. Do not turn that short gap into
+                -- an airborne death. Keep the participant in the flight
+                -- state and use the bounded server-side drop fallback only
+                -- after the native soldier had time to appear.
+                if soldier or p.soldier then
+                    if not s.requested then stats.nativeExits += 1 end
+                    falling(s, now)
+                    s.departed = true
+                else
+                    s.exitRequested = s.exitRequested or now
+                    local dropRoute = s.dropRoute or route
+                    if now-s.exitRequested >= 0.65 and dropRoute and now >= (s.dropTryAt or 0)
+                        and (s.dropTries or 0) < 8 then
+                        s.dropTryAt, s.dropTries = now + 0.8, (s.dropTries or 0) + 1
+                        stats.dropRetries += 1
+                        if spawner.DropFromFlight(bot, dropRoute, s.landing) then
+                            stats.drops += 1
+                            recordExit(now)
+                            falling(s, now)
+                            s.departed = true
+                        else
+                            stats.dropFailures += 1
+                        end
+                    end
+                    if now-s.exitRequested >= 30 and not body and not p.soldier then
+                        stats.missing += 1
+                        s.state, s.goal, s.rotating = "Eliminated", nil, false
+                        stats.eliminated += 1
+                    end
+                end
             end
             return
         elseif soldier and not p.inVehicle and (flightAt or phase == "Active") and (soldier ~= s.hangar or
@@ -447,11 +497,12 @@ function Round.Observe(bot, soldier, body, now, spawner, manDown)
         elseif phase == "Flight" and not p.inVehicle then
             if s.accepted and now - s.accepted > 1.5 then s.accepted = nil end
             if not s.accepted and (soldier or not body) then board(bot, s, now, spawner, soldier) end
-            if not body and not p.soldier and not s.accepted and route and route.t > 0 and route.t < 1
+            local dropRoute = s.dropRoute or route
+            if not body and not p.soldier and not s.accepted and dropRoute and dropRoute.t > 0 and dropRoute.t < 1
                 and movingAt and now - movingAt < 0.5
                 and now >= s.nextTry and s.tries < 3 and jumpDue(s, now, p.teamId) and now >= nextExit then
                 nextExit, s.nextTry, s.tries = now + 0.08*(1+load), now + 0.8, s.tries + 1
-                if spawner.DropFromFlight(bot, route) then
+                if spawner.DropFromFlight(bot, dropRoute, s.landing) then
                     stats.drops += 1
                     recordExit(now)
                     falling(s, now)
@@ -467,7 +518,7 @@ function Round.Observe(bot, soldier, body, now, spawner, manDown)
         s.state, s.missing = "Downed", nil
     else
         s.missing = s.missing or now
-        if now - s.missing >= (s.departed and 8 or (s.inAir and 3 or 1)) then
+        if now - s.missing >= (s.departed and 15 or (s.inAir and 3 or 1)) then
             if s.inAir then stats.airLosses += 1 end
             if not body then stats.missing += 1 end
             s.state, s.goal, s.rotating = "Eliminated", nil, false
@@ -672,6 +723,8 @@ local function abandon(s, now, reached)
         if reached then stats.visits += 1 end
     end
     s.site, s.search, s.searchAt, s.retry, s.seeking = nil, nil, now, 0, false
+    s.captureHold, s.captureSiteKey, s.captureProgress, s.captureStrength = nil,nil,nil,nil
+    s.captureAt,s.captureElapsed,s.captureStep = nil,nil,nil
     s.upgrade = nil
     s.resetNavigation = true
     s.heading = (s.heading or 0) + 1.35
@@ -680,17 +733,43 @@ end
 function Round.Search(bot, feet, now, water)
     local s = bot.dakar
     if s.rotating then return nil end
+    s.captureHold = nil
     s.heading = s.heading or math.atan2(s.plan.dz, s.plan.dx)
     local failed = bot.nav and bot.nav.failed or 0
     local routeActive = s.routeActive
     s.routeActive = nil
     s.seeking = s.site ~= nil
-    if s.site and (not Resources.Valid(s.site, now) or not Round.CanRoam(feet, s.site.at, now)
+    if s.site and Resources.CaptureComplete(s.site,bot.player.teamId) then
+        abandon(s, now, true)
+    elseif s.site and (not Resources.Valid(s.site, now) or not Round.CanRoam(feet, s.site.at, now)
+        or (s.site.capture and (not s.site.enabled or s.site.locked or s.site.captureEnabled==false))
         or Resources.IsDeep(s.site,now,water)) then
         abandon(s, now, false)
-    elseif s.site and distance(feet, s.site.at) < 12 then
+    elseif s.site and s.site.capture and Resources.CaptureInside(s.site,feet,bot.player.id) then
+        s.captureHold = true
+        if s.captureSiteKey~=s.site.key then
+            s.captureSiteKey,s.captureStrength,s.captureElapsed,s.captureStep = s.site.key,0.35,0,0
+            s.captureProgress = s.site.captureProgress or 0
+        end
+        local elapsed = math.clamp(now-(s.captureAt or now),0,0.5)
+        if not s.site.contested then s.captureElapsed += elapsed end
+        s.captureAt = now
+        local progress = s.site.captureProgress
+        -- Current hosts expose occupancy and completion, but may omit the
+        -- numeric meter. In that case uninterrupted uncontested occupancy
+        -- strengthens commitment every five seconds without faking progress.
+        local step = type(progress)=="number" and math.floor(progress/0.1+1e-6)
+            or math.floor(s.captureElapsed/5)
+        if step>s.captureStep then
+            s.captureStrength = math.min(1,s.captureStrength+(step-s.captureStep)*0.2)
+            s.captureStep = step
+        end
+        s.search, s.searchAt, s.retry = nil, now+0.25, 0
+        return nil
+    elseif s.site and not s.site.capture and distance(feet, s.site.at) < 12 then
         abandon(s, now, true)
     end
+    s.captureAt = nil
     local approaching = false
     if s.search then
         local left = distance(feet, s.search)
@@ -824,6 +903,7 @@ function Round.Goal(bot, feet, now, water)
         s.rotating, s.previous, s.progressAt, s.gap = true, feet, now, gap
         s.resetNavigation = true
         s.search, s.site, s.seeking, s.retry, s.searchAt, s.upgrade = nil, nil, false, 0, now, nil
+        s.captureHold,s.captureSiteKey,s.captureStrength,s.captureAt = nil,nil,nil,nil
         bot.roamGoal = nil
     else
         local elapsed = now-s.progressAt
@@ -922,8 +1002,8 @@ function Round.Report(now, bots, elapsed)
     log(string.format("Firestorm flight: planes=%d progress=%.2f waiting=%d aboard=%d boarded=%d refused=%d safe=%d blocked=%d sea=%d area=%d",
         math.max(aircraft, #planes), route and route.t or -1, counts.Waiting, counts.OnPlane, stats.boarded, stats.refused,
         stats.safe, stats.blocked, stats.sea, stats.invalidArea))
-    log(string.format("Firestorm jump: attempts=%d exits=%d native=%d drops=%d jumps=%d airborne=%d chute=%d landing=%d water=%d resourceTargets=%d rays=%d",
-        stats.attempts, stats.exits, stats.nativeExits, stats.drops, stats.jumps, counts.FreeFall + counts.Parachuting,
+    log(string.format("Firestorm jump: attempts=%d exits=%d native=%d drops=%d dropRetries=%d dropFailures=%d jumps=%d airborne=%d chute=%d landing=%d water=%d resourceTargets=%d rays=%d",
+        stats.attempts, stats.exits, stats.nativeExits, stats.drops, stats.dropRetries, stats.dropFailures, stats.jumps, counts.FreeFall + counts.Parachuting,
         stats.chutes, stats.landed, stats.waterLandings, stats.airResources, stats.airRays))
     if counts.OnPlane > 0 or counts.FreeFall + counts.Parachuting > 0 or not stats.reportedLanding then
         log(string.format("Firestorm schedule: elapsed=%.2f firstExit=%.2f lastExit=%.2f presses=%d minDelay=%.2f maxDelay=%.2f",
@@ -946,10 +1026,10 @@ function Round.Report(now, bots, elapsed)
         local m = Resources.Metrics()
         log(string.format("Firestorm field: armed=%d moving=%d hold=%d approaching=%d details=%d unknown=%d attempts=%d gains=%d doors=%d heal=%d plate=%d recover=%d",
             armed,moving,held,approaching,m.details,m.unknown,m.attempts,m.confirmed,m.doors,m.heal,m.plate,m.recover))
-        log(string.format("Firestorm pickup: empty=%d gunReads=%d ammoReads=%d hints=%d suppressed=%d unplaced=%d visual=%d weaponAssets=%d ammoTypes=%d ammoClasses=%d rangeData=%d angleData=%d durationData=%d gunTries=%d ammoTries=%d boxes=%d pressed=%d retries=%d noChange=%d gunGains=%d ammoGains=%d blocked=%d",
-            empty,m.gunReads,m.ammoReads,m.hints,m.suppressed,m.unplaced,m.visualAssets,m.weaponAssets,m.ammoTypes,m.ammoClasses,
+        log(string.format("Firestorm pickup: empty=%d selected=%d interactions=%d aim=%d/%d ready=%d gunReads=%d ammoReads=%d hints=%d suppressed=%d unplaced=%d visual=%d weaponAssets=%d ammoTypes=%d ammoClasses=%d rangeData=%d angleData=%d durationData=%d gunTries=%d ammoTries=%d boxes=%d boxGains=%d pressed=%d retries=%d noChange=%d gunGains=%d ammoGains=%d blocked=%d",
+            empty,m.selected,m.interactionEntities,m.aimPasses,m.aimChecks,m.inputReady,m.gunReads,m.ammoReads,m.hints,m.suppressed,m.unplaced,m.visualAssets,m.weaponAssets,m.ammoTypes,m.ammoClasses,
             m.interactionDistances,m.interactionAngles,m.interactionDurations,
-            m.gunTries,m.ammoTries,m.containerTries,m.presses,m.retries,m.timeouts,m.gunGains,m.ammoGains,m.blocked))
+            m.gunTries,m.ammoTries,m.containerTries,m.containerGains,m.presses,m.retries,m.timeouts,m.gunGains,m.ammoGains,m.blocked))
     end
     table.clear(peaks)
     worst = 0

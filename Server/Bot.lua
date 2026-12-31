@@ -375,7 +375,7 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
     local goal = rotation
     if not rotating then
         if formal and (self.order.kind == "objective" or self.order.kind == "roam") then
-            if self.dakar.item then goal = self.dakar.search
+            if self.dakar.item and not self.dakar.captureHold then goal = self.dakar.search
             else goal = Round.Search(self, transform.trans, Clock.now, Water) end
         else
             if formal then self.dakar.seeking = false end
@@ -850,6 +850,11 @@ function Bot:ApplyInput()
     self:SetLevel(EntryInputActionEnum.EIAToolbox, action.toolbox and 1 or 0)
     local pickupEdge = action.interact and self.dakar and self.dakar.pickupHeld
         and self.sentLevels[EntryInputActionEnum.EIAInteract]~=1
+    -- Supply the exact view before the interaction edge is dispatched.
+    if self.steer then
+        input.authoritativeAimingYaw = self.steer.viewYaw
+        input.authoritativeAimingPitch = self.steer.viewPitch
+    end
     self:SetLevel(EntryInputActionEnum.EIAInteract, action.interact and 1 or 0)
     if pickupEdge then Field.Pressed(self) end
     self:SetLevel(EntryInputActionEnum.EIASelectWeapon1, action.selectWeapon == 1 and 1 or 0)

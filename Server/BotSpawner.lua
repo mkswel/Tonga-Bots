@@ -1503,26 +1503,77 @@ end
 
 -- Some Dakar transports expose their live transform without a boardable
 -- passenger entity. Release a waiting participant at the aircraft only.
-function BotSpawner.DropFromFlight(bot, route)
+function BotSpawner.DropFromFlight(bot, route, landing)
     local player = bot.player
-    if not isFirestormMode() or not bot.dakar or bot.dakar.state ~= "Waiting"
-        or player.soldier or player.inVehicle or route.t <= 0 or route.t >= 1 then return false end
-    -- Consecutive releases can share one world sample.
+    local existing = player.soldier
+    local routeT = route and route.t
+    if type(routeT) ~= "number" or routeT <= 0 or routeT >= 1 then routeT = 0.5 end
+    if not isFirestormMode() or not bot.dakar
+        or (bot.dakar.state ~= "Waiting" and bot.dakar.state ~= "OnPlane")
+        or (existing and existing.isValid ~= false and existing.isAlive ~= false)
+        or player.inVehicle then return false end
+    -- Consecutive releases can share one world sample. `landing` comes from
+    -- FirestormRound's already validated ahead-of-plane ground sample. The
+    -- old route-height fallback is retained for hosts that do not publish a
+    -- sample, but native replacement soldiers must be created at ground
+    -- height or BFV drops the player before a body is published.
     local lateral = ((player.id % 7) - 3) * 1.5
-    local at = vector.create(route.x + route.dz*lateral, route.y - 6, route.z - route.dx*lateral)
-    if RaycastManager:RaycastHits(OBSTACLE_FLAGS, at, at - vector.create(0, 65, 0), 0.98) ~= false
-        or not BotSpawner.SelectKit(bot) then return false end
-    local transform = {
-        trans = at, up = vector.create(0, 1, 0),
-        forward = vector.create(route.dx, 0, route.dz), right = vector.create(route.dz, 0, -route.dx),
-    }
-    local soldier = player:CreateSoldier(nil, transform)
-    if not soldier or not player:SpawnSoldierAt(soldier, transform, CharacterPoseType.CharacterPoseType_Stand) then
-        return false
+    local base = landing and landing.trans or landing
+    local candidates = {}
+    local function deep(position)
+        local ok, result = pcall(function() return Water and Water.IsDeep and Water.IsDeep(position) end)
+        return ok and result == true
     end
-    BotSpawner.FinishBoarding(bot, soldier)
-    bot:ResetLife()
-    return true
+    local function outside(position)
+        local ok, result = pcall(function() return Game:IsOutsideCombatArea(position, player.teamId) end)
+        return ok and result == true
+    end
+    if base and base.x and base.y and base.z then
+        table.insert(candidates, vector.create(base.x + route.dz*lateral, base.y + 0.15, base.z - route.dx*lateral))
+        table.insert(candidates, vector.create(base.x, base.y + 0.15, base.z))
+        -- A lateral offset can cross a shoreline even when the sampled centre
+        -- is dry. Snap close candidates and keep the original sample as a
+        -- final fallback instead of converting a valid release into a death.
+        local snapped = NavMesh and NavMesh:IsAvailable() and NavMesh:Snap(candidates[1])
+        if snapped and (snapped.x-candidates[1].x)^2 + (snapped.z-candidates[1].z)^2 <= 4.5^2
+            and not deep(snapped) then
+            table.insert(candidates, 1, vector.create(snapped.x, snapped.y + 0.15, snapped.z))
+        end
+    else
+        candidates[1] = vector.create(route.x + route.dz*lateral, route.y - 6, route.z - route.dx*lateral)
+        if RaycastManager:RaycastHits(OBSTACLE_FLAGS, candidates[1], candidates[1] - vector.create(0, 65, 0), 0.98) ~= false then
+            return false
+        end
+    end
+    if not BotSpawner.SelectKit(bot) then return false end
+    local fallback = candidates[#candidates]
+    table.sort(candidates, function(a,b)
+        local ao, bo = outside(a), outside(b)
+        if ao ~= bo then return not ao end
+        local ad, bd = deep(a), deep(b)
+        if ad ~= bd then return not ad end
+        return false
+    end)
+    for _,candidate in ipairs(candidates) do
+        if not deep(candidate) or candidate == fallback then
+            local transform = {
+                trans = candidate, up = vector.create(0, 1, 0),
+                forward = vector.create(route.dx, 0, route.dz), right = vector.create(route.dz, 0, -route.dx),
+            }
+            local ok, soldier = pcall(function() return player:CreateSoldier(nil, transform) end)
+            if ok and soldier then
+                local spawned, result = pcall(function()
+                    return player:SpawnSoldierAt(soldier, transform, CharacterPoseType.CharacterPoseType_Stand)
+                end)
+                if spawned and result then
+                    BotSpawner.FinishBoarding(bot, soldier)
+                    bot:ResetLife()
+                    return true
+                end
+            end
+        end
+    end
+    return false
 end
 
 return BotSpawner

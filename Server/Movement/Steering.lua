@@ -572,6 +572,14 @@ end
 function Steering.DoorStep(bot, transform, deltaTime)
     local state = bot.steer
     local feet = transform.trans
+    -- This tail step must never change an interaction's exact aim or open an
+    -- unrelated door while another action owns movement.
+    if (bot.dakar and (bot.dakar.precise or bot.dakar.use or bot.dakar.captureHold))
+        or (bot.action and bot.action.interact) or (bot.revive and bot.revive.started)
+        or (bot.order and bot.order.kind == "stop") then
+        state.onStairs = false
+        return
+    end
     state.doorTimer -= deltaTime
     if state.doorStuck then
         state.doorStuck = false
@@ -582,7 +590,8 @@ function Steering.DoorStep(bot, transform, deltaTime)
         end
     end
     local moveForward, moveStrafe = bot.move.forward or 0, bot.move.strafe or 0
-    if state.doorTimer <= 0 and (moveForward > 0.1 or math.abs(moveStrafe) > 0.2) then
+    local target = bot.dakar and bot.dakar.door or nil
+    if state.doorTimer <= 0 and (moveForward > 0.1 or math.abs(moveStrafe) > 0.2 or target) then
         state.doorTimer = 0.25
         local forward = transform.forward
         local right = transform.right
@@ -591,7 +600,12 @@ function Steering.DoorStep(bot, transform, deltaTime)
             dx += right.x * moveStrafe
             dz += right.z * moveStrafe
         end
+        if target and ((target.x-feet.x)^2+(target.z-feet.z)^2<3.4^2
+            or math.abs(dx) + math.abs(dz) < 1e-3) then
+            dx, dz = target.x - feet.x, target.z - feet.z
+        end
         local length = math.sqrt(dx ^ 2 + dz ^ 2)
+        -- FollowEdge is the server door handler and has no camera-ray gate.
         if length > 1e-3 and Doors.OpenAhead(bot, feet, dx / length, dz / length) then
             state.progressMark = nil
         end
