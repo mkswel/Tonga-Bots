@@ -5,8 +5,11 @@ local Round = require('FirestormRound')
 local Doors = require('Movement/Doors')
 local Steering = require('Movement/Steering')
 local Water = require('Movement/Water')
+local Windows = require('Movement/Windows')
 local Perception = require('Combat/Perception')
 local Field = {}
+
+local PICKUP_AIM_COS = math.cos(math.rad(1.0))
 
 local function flat(a,b)
     return math.sqrt((a.x-b.x)^2+(a.z-b.z)^2)
@@ -125,6 +128,50 @@ local function pickupFacing(item)
     return math.cos(math.clamp(radians,math.rad(5),math.rad(85)))
 end
 
+-- Pickup input is sent only while the complete 3D view ray is centered on
+-- the loot's interaction point. The interaction angle supplied by the game
+-- can be wider than this alignment gate, so no random aiming error is used.
+function Field.PickupAimAligned(bot,feet,point)
+    local steer = bot and bot.steer
+    if not steer or type(steer.viewYaw)~="number" or type(steer.viewPitch)~="number" then return false end
+    local aim = lootAimPoint(point)
+    local dx,dy,dz = aim.x-feet.x,aim.y-feet.y-1.48,aim.z-feet.z
+    local length = math.sqrt(dx*dx+dy*dy+dz*dz)
+    if length<1e-3 then return true end
+    local cp = math.cos(steer.viewPitch)
+    local vx,vy,vz = -math.sin(steer.viewYaw)*cp,math.sin(steer.viewPitch),math.cos(steer.viewYaw)*cp
+    return (vx*dx+vy*dy+vz*dz)/length >= PICKUP_AIM_COS
+end
+
+function Field.FleeProbability(health,hurt,distance)
+    local critical = math.clamp((0.20-health)/0.20,0,1)
+    local chance = 0.015 + 0.94*critical*critical*(3-2*critical)
+    if hurt and distance<10 and health>0.15 then chance += 0.035 end
+    return math.clamp(chance,0.015,0.98)
+end
+
+function Field.WantsResourceSearch(armed,rounds,health)
+    return (not armed or rounds<18) and health>=0.65
+end
+
+local function threatKey(target,lastSeen)
+    local id = target and target.id
+    if id ~= nil then return tostring(id) end
+    local point = target and target.position or lastSeen
+    if point then return string.format("%d:%d",math.floor(point.x/8),math.floor(point.z/8)) end
+    return "nearby"
+end
+
+local function shouldEscape(s,target,lastSeen,hurt,distance,health)
+    local band = health<=0.05 and 3 or health<=0.10 and 2 or health<=0.20 and 1 or 0
+    local key = threatKey(target,lastSeen)..":"..band..":"..(hurt and "hit" or "seen")
+    if s.fleeDecisionKey~=key then
+        s.fleeDecisionKey = key
+        s.fleeDecision = math.random()<Field.FleeProbability(health,hurt,distance)
+    end
+    return s.fleeDecision == true
+end
+
 function Field.Prepare(bot,soldier,now)
     local s = bot.dakar
     s.precise,s.pickupHeld = false,false
@@ -187,6 +234,7 @@ local function release(s,now,delay)
         if delay then item.blocked = math.max(item.blocked or 0,now+delay) end
     end
     s.item,s.door,s.usingAt,s.approach,s.best,s.approachAt,s.sent = nil,nil,nil,nil,nil,nil,nil
+    s.windowEntry,s.windowRoute,s.windowCrossed,s.windowFailed = nil,nil,nil,nil
     s.reachAt,s.obstructed,s.alignedAt,s.backOut,s.retryApproach,s.entry = nil,nil,nil,nil,nil,nil
     s.precise,s.nearDeadline,s.holdUntil,s.checkedFeet,s.pickupHeld = nil,nil,nil,nil,nil
     -- Despawning the object can precede the weapon component update.
@@ -195,6 +243,32 @@ local function release(s,now,delay)
     s.fieldAt = now+0.35
     s.resetNavigation = true
 end
+
+local function updateWindowRoute(s,feet,p,now)
+    if s.windowCrossed then return true end
+    local entry = s.windowEntry
+    if entry then
+        local crossed = (feet.x-entry.wall.x)*entry.dx + (feet.z-entry.wall.z)*entry.dz
+        if crossed > 0.75 then
+            s.windowEntry,s.windowCrossed = nil,true
+            return true
+        end
+        if now >= entry.untilAt then
+            s.windowEntry,s.windowFailed = nil,true
+            return false
+        end
+        return true
+    end
+    if s.windowFailed or not Windows.Across then return false end
+    local wall,dx,dz,key,info = Windows.Across(feet,p)
+    if not wall then return false end
+    local toWindow,beyond = flat(feet,wall),flat(wall,p)
+    if toWindow < 1.1 or toWindow > 18 or beyond < 1.5 or math.abs(p.y-feet.y) > 1.8 then return false end
+    s.windowEntry = {wall=wall,dx=dx,dz=dz,key=key,info=info,untilAt=now+10}
+    return true
+end
+
+Field.UpdateWindowRoute = updateWindowRoute
 
 local function canGo(bot,feet,point,now)
     return Round.CanRoam(feet,point,now)
@@ -258,8 +332,9 @@ local function useNearby(bot,tf,now,dt,item,d,dy)
     local facing = d>0.04 and (dx*viewX+dz*viewZ)/d or 0
     local aimY = p.y+0.55
     bot.steer.viewPitch = math.clamp(math.atan2(aimY-feet.y-1.48,math.max(0.2,d)),-1.05,0.75)
+    local aimed = Field.PickupAimAligned(bot,feet,p)
     local desired = container and 1.35 or pickupDistance(item,s.retryApproach)
-    if not s.sent and (d>desired or d<0.28 or facing<pickupFacing(item)) then
+    if not s.sent and (d>desired or d<0.28 or facing<pickupFacing(item) or not aimed) then
         s.alignedAt = nil
         if d<0.28 then
             bot.move.forward = -0.35
@@ -280,7 +355,7 @@ local function useNearby(bot,tf,now,dt,item,d,dy)
         startUse(s,item,now)
     end
     if s.pending and now<s.holdUntil then
-        if facing>=pickupFacing(item) and d<=desired+0.25 then
+        if facing>=pickupFacing(item) and aimed and d<=desired+0.25 then
             bot.action.interact,s.pickupHeld = true,true
         else
             -- Never re-press on the spot after losing the aim lock.
@@ -375,21 +450,29 @@ local function pickup(bot,tf,now,dt)
     if (not s.approachAt or now>=s.approachAt) and Round.LocalSlot(s,now) then
         s.approachAt = now+1.2
         local waypoint = p
+        local windowRoute = updateWindowRoute(s,feet,p,now)
+        s.windowRoute = windowRoute
         -- Approach an indoor target through a nearby door on its floor.
-        -- The normal path follower opens the leaf as it crosses the sill.
-        if s.door==nil and (d>3 or s.obstructed) and Doors.NearestInfo then
-            local door = Doors.NearestInfo(p,12)
+        -- A clear, recognized window toward the target is tried first. The Navigator keeps the loot as the final goal
+        -- while the normal vault input crosses it. If that vault times out, the stored door route is used next.
+        -- The normal path follower opens a selected door as it crosses the sill.
+        if not windowRoute and s.door==nil and (d>3 or s.obstructed) and Doors.NearestInfo then
+            local door = Doors.NearestInfo(p,12,feet)
             if door then
                 local side = (feet.x-door.x)*door.fx + (feet.z-door.z)*door.fz
                 local inside = (p.x-door.x)*door.fx + (p.z-door.z)*door.fz
-                if (side*inside<0 or s.obstructed) and flat(feet,door.position)<d+8 then
+                if side*inside<0 or s.obstructed then
                     s.door = door.position
                     Resources.Metrics().doors += 1
                 end
             end
         end
         if s.door and flat(feet,s.door)<1.65 and math.abs(s.door.y-feet.y)<1.7 then s.door = false end
-        if s.door then waypoint = s.door end
+        if windowRoute then
+            waypoint = p
+        elseif s.door then
+            waypoint = s.door
+        end
         local snap = waypoint
         if NavMesh:IsAvailable() then snap = NavMesh:Snap(waypoint) end
         if not snap or math.abs(snap.y-waypoint.y)>1.65 or flat(snap,waypoint)>2.5
@@ -496,14 +579,21 @@ function Field.Decide(bot,soldier,tf,alive,target,now,dt,owner)
     local weak = s.inv.health<0.3
     if (not s.armed or weak) and (distance<24 or hurt) then
         local threat = target and target.position or c.lastSeen
-        if threat then
+        if threat and shouldEscape(s,target,c.lastSeen,hurt,distance,s.inv.health) then
             local retreat = escape(bot,feet,threat,now)
             if retreat then return "navigate",retreat,true end
         end
+    elseif not target and not hurt then
+        s.fleeDecisionKey,s.fleeDecision = nil,nil
     end
     if (target or hurt) and s.use then s.use = nil end
     if not target and not hurt and not s.usingAt and sustain(bot,soldier,now) then
         return "owned","Firestorm treatment"
+    end
+    if Field.WantsResourceSearch(s.armed,s.inv.rounds,s.inv.health) then
+        local mode,p,sprint = pickup(bot,tf,now,dt)
+        if mode then return mode,p,sprint end
+        return "order"
     end
     local anchor = formation(bot,alive,feet,now)
     if anchor and (not s.armed or distance>25) then

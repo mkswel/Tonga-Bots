@@ -581,11 +581,18 @@ function Steering.DoorStep(bot, transform, deltaTime)
             state.progressMark = nil -- waiting for the door to swing is not "stuck"
         end
     end
-    if state.doorTimer <= 0 and bot.move.forward > 0.1 then
+    local moveForward, moveStrafe = bot.move.forward or 0, bot.move.strafe or 0
+    if state.doorTimer <= 0 and (moveForward > 0.1 or math.abs(moveStrafe) > 0.2) then
         state.doorTimer = 0.25
         local forward = transform.forward
-        local length = math.sqrt(forward.x ^ 2 + forward.z ^ 2)
-        if length > 1e-3 and Doors.OpenAhead(bot, feet, forward.x / length, forward.z / length) then
+        local right = transform.right
+        local dx, dz = forward.x * moveForward, forward.z * moveForward
+        if right then
+            dx += right.x * moveStrafe
+            dz += right.z * moveStrafe
+        end
+        local length = math.sqrt(dx ^ 2 + dz ^ 2)
+        if length > 1e-3 and Doors.OpenAhead(bot, feet, dx / length, dz / length) then
             state.progressMark = nil
         end
     end

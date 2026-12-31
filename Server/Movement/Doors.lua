@@ -168,12 +168,14 @@ function Doors.Nearest(position, radius)
     return info and info.position or nil
 end
 
--- Full descriptor of the nearest door within radius metres on the same floor: { position, x, y, z, fx, fz, id }, or nil.
-function Doors.NearestInfo(position, radius)
+-- Full descriptor of the nearest door within radius metres on the target's floor. With an origin, a door between the
+-- origin and target is preferred: { position, x, y, z, fx, fz, id }, or nil.
+function Doors.NearestInfo(position, radius, from)
     local px, py, pz = position.x, position.y, position.z
     local cx, cz = math.floor(px * INV_CELL), math.floor(pz * INV_CELL)
     local span = radius <= CELL and 1 or math.ceil(radius * INV_CELL)
     local best, bestDistance = nil, radius * radius
+    local crossing, crossingScore
     for gx = cx - span, cx + span do
         local row = gx * KEY_STRIDE
         for gz = cz - span, cz + span do
@@ -186,11 +188,31 @@ function Doors.NearestInfo(position, radius)
                     if d < bestDistance and math.abs(door.y - py) <= 2.5 then
                         best, bestDistance = door, d
                     end
+                    if from and d < radius * radius and math.abs(door.y - py) <= 2.5 then
+                        local targetSide = -ox * door.fx - oz * door.fz
+                        local sourceX, sourceZ = from.x-door.x, from.z-door.z
+                        local sourceSide = sourceX * door.fx + sourceZ * door.fz
+                        local sourceDistance = math.sqrt(sourceX * sourceX + sourceZ * sourceZ)
+                        local segmentX, segmentZ = px-from.x, pz-from.z
+                        local segmentLength2 = segmentX * segmentX + segmentZ * segmentZ
+                        local lineDistance = 0.0
+                        if segmentLength2 > 1e-4 then
+                            local t = math.clamp(((door.x-from.x) * segmentX + (door.z-from.z) * segmentZ) / segmentLength2, 0, 1)
+                            local nearestX, nearestZ = from.x + segmentX * t, from.z + segmentZ * t
+                            lineDistance = math.sqrt((door.x-nearestX)^2 + (door.z-nearestZ)^2)
+                        end
+                        -- Prefer a short complete route through a doorway near the bot-to-loot corridor. A target-nearest
+                        -- door can be on the far side of the building and make an otherwise close pickup a long detour.
+                        local score = sourceDistance + math.sqrt(d) + lineDistance * 0.75
+                        if sourceSide * targetSide <= 0 and (not crossingScore or score < crossingScore) then
+                            crossing, crossingScore = door, score
+                        end
+                    end
                 end
             end
         end
     end
-    return best
+    return crossing or best
 end
 
 -- A stuck bot within 1.5 m of an open door is caught on its leaf: close it and open it the other way from now on.

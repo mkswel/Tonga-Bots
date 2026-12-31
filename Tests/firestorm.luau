@@ -26,8 +26,105 @@ local function runtimeInteractionEntity(entity)
 end
 env.InteractionEntity=runtimeInteractionEntity
 local index = setfenv(assert(loadstring(resources,"FirestormResources")),env)()
-env.require = function(name) assert(name=="FirestormResources") return index end
-local round = setfenv(assert(loadstring(source, "FirestormRound")), env)()
+local round, field
+local testDoors = {}
+local windowCandidate
+local testWindows = {Across=function()
+    if not windowCandidate then return nil end
+    return windowCandidate.wall,windowCandidate.dx,windowCandidate.dz,windowCandidate.key,windowCandidate.info
+end}
+local testSteering = {Face=noop}
+local testWater = {IsDeep=no,Depth=function() return 0 end}
+local testPerception = {HealthFraction=function(health,maximum) return maximum>0 and health/maximum or 0 end}
+env.require = function(name)
+    if name=="FirestormResources" then return index end
+    if name=="FirestormRound" then return round end
+    if name=="Movement/Doors" then return testDoors end
+    if name=="Movement/Windows" then return testWindows end
+    if name=="Movement/Steering" then return testSteering end
+    if name=="Movement/Water" then return testWater end
+    if name=="Combat/Perception" then return testPerception end
+    if name=="../Clock" then return {now=0} end
+    if name=="../Log" then return {Info=noop,Limited=noop} end
+    if name=="../Stats" then return {Add=noop} end
+    error("unexpected Firestorm test dependency "..name)
+end
+round = setfenv(assert(loadstring(source,"FirestormRound")),env)()
+testDoors = setfenv(assert(loadstring(doorsSource,"FirestormDoors")),env)()
+field = setfenv(assert(loadstring(fieldSource,"FirestormField")),env)()
+
+do
+    local feet = vector.create(0,0,0)
+    local point = vector.create(0,0,4)
+    local bot = {steer={viewYaw=0,viewPitch=math.atan2(-0.93,4)}}
+    assert(field.PickupAimAligned(bot,feet,point),"3D pickup aim should accept the centered item")
+    bot.steer.viewYaw = math.rad(1.1)
+    assert(not field.PickupAimAligned(bot,feet,point),"horizontal error beyond 1 degree must block interaction")
+    bot.steer.viewYaw = 0
+    bot.steer.viewPitch += math.rad(1.1)
+    assert(not field.PickupAimAligned(bot,feet,point),"vertical error beyond 1 degree must block interaction")
+    local raised = vector.create(0,1,4)
+    bot.steer.viewPitch = math.atan2(0.07,4)
+    assert(field.PickupAimAligned(bot,feet,raised),"raised items must use their own 3D aim point")
+    local right = vector.create(4,0,0)
+    bot.steer.viewYaw,bot.steer.viewPitch = -math.pi/2,math.atan2(-0.93,4)
+    assert(field.PickupAimAligned(bot,feet,right),"pickup yaw sign must match the game's view convention")
+    assert(field.FleeProbability(1,false,8)<0.02 and field.FleeProbability(0.1,false,8)>0.20
+        and field.FleeProbability(0.02,false,8)>0.85,"escape chance should rise sharply only near critical health")
+    assert(field.WantsResourceSearch(false,0,0.9) and field.WantsResourceSearch(true,8,0.8)
+        and not field.WantsResourceSearch(false,0,0.4) and not field.WantsResourceSearch(true,80,0.9),
+        "healthy bots with insufficient equipment should prioritize resource navigation")
+    local seeker = {dakar={armed=false,inv={health=0.9,rounds=0,firearms=0},cool={},fieldAt=0},
+        combat={attackerTimer=0,lastSeenTimer=0},order={kind="objective"},player={id=101,teamId=1},action={},move={}}
+    index.Reset()
+    assert(field.Decide(seeker,{}, {trans=feet},{},nil,1,0.1,{})=="order",
+        "healthy unarmed bots should leave movement for the Firestorm resource route")
+    print("PASS centered 3D pickup aim, low healthy escape odds, critical-health retreat and resource priority")
+end
+
+do
+    local entries = {
+        {uniqueId=1,transform={trans=vector.create(14,0,0),forward=vector.create(1,0,0)}},
+        {uniqueId=2,transform={trans=vector.create(9,0,0),forward=vector.create(1,0,0)}},
+    }
+    env.BarrierEntity = function(entity) return entity end
+    env.EntityManager = {GetIterator=function(_,kind)
+        assert(kind=="ServerAnimatedBarrierEntity")
+        local i=0
+        return {Next=function() i+=1 return entries[i] end}
+    end}
+    testDoors.Reset()
+    testDoors.Update(0)
+    local target,from = vector.create(12,0,0),vector.create(0,0,0)
+    assert(testDoors.NearestInfo(target,12).x==14,"legacy door lookup should remain nearest-to-target")
+    local crossing = testDoors.NearestInfo(target,12,from)
+    assert(crossing and crossing.x==9,"loot approach selected door x="..tostring(crossing and crossing.x))
+    entries = {
+        {uniqueId=3,transform={trans=vector.create(19,0,5),forward=vector.create(1,0,0)}},
+        {uniqueId=4,transform={trans=vector.create(10,0,0),forward=vector.create(1,0,0)}},
+    }
+    testDoors.Update(10)
+    local throughShortRoute = testDoors.NearestInfo(vector.create(20,0,0),12,vector.create(0,0,0))
+    assert(throughShortRoute and throughShortRoute.x==10,
+        "door choice should minimize the complete bot-door-loot route and favor doors near its corridor")
+    print("PASS indoor loot routing prefers a door on the bot-to-item crossing")
+end
+
+do
+    local feet,target = vector.create(0,0,0),vector.create(8,0,0)
+    windowCandidate = {wall=vector.create(3,0,0),dx=1,dz=0,key="window-test",info={}}
+    local route = {}
+    assert(field.UpdateWindowRoute(route,feet,target,1) and route.windowEntry,
+        "a recognized window between the bot and loot should start an entry route")
+    assert(field.UpdateWindowRoute(route,vector.create(4,0,0),target,2) and route.windowCrossed and not route.windowEntry,
+        "crossing the selected window should keep the item as the navigation goal")
+    local failed = {}
+    assert(field.UpdateWindowRoute(failed,feet,target,3),"a selected window should remain active while being attempted")
+    assert(not field.UpdateWindowRoute(failed,feet,target,14) and failed.windowFailed,
+        "a window that cannot be crossed should time out and allow the door route")
+    windowCandidate = nil
+    print("PASS Firestorm resource routes try recognized windows and fall back after a bounded attempt")
+end
 local time, stage, remaining, announced, plane, progress = 0, 2, 200, 1, 0, 0
 local function notice(msg) table.insert(logs, msg) end
 function pm:ReadFirestorm()
@@ -111,6 +208,10 @@ local function fall(t,y)
     round.Air(a,{trans=vector.create(0,y,0)},t,0.1,{Face=noop},0)
 end
 local leftAt = a.dakar.left
+a.dakar.landing,a.dakar.aimed,a.dakar.knownCircle,a.dakar.nextAirTarget = nil,nil,nil,nil
+local waterOnly = {IsDeep=yes,Depth=function() return 5 end}
+round.Air(a,{trans=vector.create(0,500,0)},leftAt+0.5,0.1,{Face=noop},0,waterOnly)
+assert(a.dakar.landing==nil,"a rejected water destination must not become the fallback glide point")
 fall(leftAt+1,500)
 local delay = a.dakar.chuteDelay
 assert(delay >= 8 and delay <= 18 and delay ~= b.dakar.chuteDelay)
@@ -383,6 +484,12 @@ do
     for i=1,5 do round.Update(4+i*0.2,bots,{},0) end
     local active,special,errors = index.Count(5)
     assert(active==5 and special==3 and errors==0)
+    lead.dakar.state,lead.dakar.aimed,lead.dakar.knownCircle = "FreeFall",nil,nil
+    lead.dakar.landing,lead.dakar.airResource,lead.dakar.airResourceAt = nil,nil,0
+    round.Air(lead,{trans=vector.create(0,500,0)},5.4,0.1,{Face=noop},0,testWater)
+    assert(lead.dakar.airResource and lead.dakar.landing.x==200,
+        "an eligible known Firestorm resource should become the dry glide destination")
+    lead.dakar.state = "Alive"
     assert(not round.Goal(lead,pos,5,water))
     local goal = assert(round.Search(lead,pos,5,water))
     assert(lead.dakar.seeking and lead.dakar.site.at.x==200 and goal.x>90)

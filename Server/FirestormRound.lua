@@ -66,7 +66,7 @@ function Round.Reset(bots, notice, over)
     searchBudget, rotationBudget, upgradeBudget = budget(0.025), budget(0.02), budget(0.05)
     localBudget = budget(0.02)
     stats = { shore=0, assignments=0, visits=0, detours=0, boarded=0, refused=0, attempts=0, exits=0, jumps=0, drops=0, landed=0,
-        safe=0, blocked=0, sea=0, invalidArea=0, nativeExits=0, waterLandings=0, airLosses=0, missing=0, airRays=0, failedPath=0, offMesh=0, outside=0, wet=0,
+        safe=0, blocked=0, sea=0, invalidArea=0, nativeExits=0, waterLandings=0, airResources=0, airLosses=0, missing=0, airRays=0, failedPath=0, offMesh=0, outside=0, wet=0,
         chutes=0, eliminated=0, snaps=0, misses=0, reads=0, stalled=0 }
     if notice then transition(over and "RoundOver" or "Loading") end
 end
@@ -478,19 +478,63 @@ end
 
 -- Use the soldier's actual change in height. A key press alone does not
 -- prove that the canopy opened. Ground contact must persist across samples.
--- One candidate per phase (before/after publication of the first circle).
--- Until the circle exists use the measured inland bearing. Never invent
--- a map centre or force a departure when the aircraft is over water.
-local function chooseLanding(bot, s, feet, now)
+-- Sample before and after publication of the first circle. Rejected water or
+-- area candidates get a bounded set of alternate headings, never a forced
+-- landing at the current position over water.
+local MAX_AIR_RESOURCE_RANGE = 320
+
+local function resourceLanding(bot,s,feet,now,water)
+    if not s.plan then return nil end
+    local site = s.airResource
+    if site and (not Resources.Valid(site,now) or not Round.CanRoam(feet,site.at,now)
+        or Game:IsOutsideCombatArea(site.at,bot.player.teamId)
+        or (water and water.IsDeep and water.IsDeep(site.at))) then
+        s.airResource = nil
+        site = nil
+    end
+    if not site and now >= (s.airResourceAt or 0) then
+        s.airResourceAt = now + 1.25
+        site = Resources.Pick(s,feet,now,function(from,goal,t)
+            local dx,dz = from.x-goal.x,from.z-goal.z
+            return dx*dx+dz*dz <= MAX_AIR_RESOURCE_RANGE^2 and Round.CanRoam(from,goal,t)
+                and not Game:IsOutsideCombatArea(goal,bot.player.teamId)
+        end,water)
+        if site then
+            s.airResource = site
+            stats.airResources += 1
+        end
+    end
+    return site and site.at or nil
+end
+
+local function dryAt(feet,water)
+    if water and water.Depth then
+        local depth = water.Depth(feet.x,feet.y,feet.z)
+        return (depth or 0) < 1.4
+    end
+    return not (water and water.IsDeep and water.IsDeep(feet))
+end
+
+local function safeCurrentLanding(bot,feet,now,water)
+    return dryAt(feet,water) and Round.CanRoam(feet,feet,now)
+        and not Game:IsOutsideCombatArea(feet,bot.player.teamId)
+end
+
+local function chooseLanding(bot, s, feet, now, water)
     local c = zone and now-zone.at <= 2 and zone.current
-    if s.aimed and (not c or s.knownCircle) then return end
+    if s.aimed and (not c or s.knownCircle) and (s.landing or now < (s.nextAirTarget or 0)) then return end
     if c and not s.knownCircle and s.landing and
         (s.landing.x-feet.x)*(c.x-feet.x)+(s.landing.z-feet.z)*(c.z-feet.z)<0 then
-        s.landing = feet
+        s.landing = safeCurrentLanding(bot,feet,now,water) and feet or nil
     end
     if now < nextTerrain or not RaycastManager.Raycast then return end
     nextTerrain = now + 0.06
     s.aimed, s.knownCircle = true, c ~= nil
+    local resource = resourceLanding(bot,s,feet,now,water)
+    if resource then
+        s.landing, s.floor = resource, resource.y
+        return
+    end
     local dx, dz = s.plan.dx, s.plan.dz
     if s.inland then dx, dz = s.inland.x, s.inland.z end
     local length = 140 + 90*math.random()
@@ -505,20 +549,28 @@ local function chooseLanding(bot, s, feet, now)
     local candidate = feet + vector.create(math.cos(angle)*length,0,math.sin(angle)*length)
     local land = landBelow(candidate)
     if land and (not c or (land.x-c.x)^2+(land.z-c.z)^2<=c.radius^2)
-        and not Game:IsOutsideCombatArea(land,bot.player.teamId) then
+        and not Game:IsOutsideCombatArea(land,bot.player.teamId)
+        and not (water and water.IsDeep and water.IsDeep(land)) then
         s.landing, s.floor = land, land.y
-    elseif c and (not s.landing or (s.landing.x-feet.x)*dx+(s.landing.z-feet.z)*dz < 0) then
+    elseif c and (not s.landing or (s.landing.x-feet.x)*dx+(s.landing.z-feet.z)*dz < 0)
+        and safeCurrentLanding(bot,feet,now,water) then
         s.landing = feet
+    elseif not s.landing then
+        s.airSearchCount = (s.airSearchCount or 0) + 1
+        s.airBaseAngle = s.airBaseAngle or s.angle or 0
+        local offsets = {math.rad(55),-math.rad(55),math.rad(110),-math.rad(110),math.pi}
+        s.angle = s.airBaseAngle + offsets[(s.airSearchCount-1)%#offsets+1]
+        s.nextAirTarget = now + 0.45
     end
 end
 
-function Round.Air(bot, tf, now, dt, steering, flags)
+function Round.Air(bot, tf, now, dt, steering, flags, water)
     local s = bot.dakar
     if s.state == "Alive" then return false end
     if s.state ~= "FreeFall" and s.state ~= "Parachuting" then return true end
     local feet = tf.trans
     local elapsed = now - s.left
-    chooseLanding(bot, s, feet, now)
+    chooseLanding(bot, s, feet, now, water)
     s.chuteDelay = s.chuteDelay or 8 + math.random()*9.9
     if s.landing then
         local dx, dz = s.landing.x - feet.x, s.landing.z - feet.z
@@ -530,7 +582,8 @@ function Round.Air(bot, tf, now, dt, steering, flags)
             bot.move.forward = 0
         end
     else
-        steering.Face(bot, tf, s.plan.dx, s.plan.dz, dt)
+        local dx,dz = s.inland and s.inland.x or s.plan.dx,s.inland and s.inland.z or s.plan.dz
+        steering.Face(bot, tf, dx, dz, dt)
         bot.move.forward = 0.35
     end
     if now >= s.checkAt or (not s.pressed and elapsed >= s.chuteDelay and s.state=="FreeFall" and s.at ~= now) then
@@ -869,9 +922,9 @@ function Round.Report(now, bots, elapsed)
     log(string.format("Firestorm flight: planes=%d progress=%.2f waiting=%d aboard=%d boarded=%d refused=%d safe=%d blocked=%d sea=%d area=%d",
         math.max(aircraft, #planes), route and route.t or -1, counts.Waiting, counts.OnPlane, stats.boarded, stats.refused,
         stats.safe, stats.blocked, stats.sea, stats.invalidArea))
-    log(string.format("Firestorm jump: attempts=%d exits=%d native=%d drops=%d jumps=%d airborne=%d chute=%d landing=%d water=%d rays=%d",
+    log(string.format("Firestorm jump: attempts=%d exits=%d native=%d drops=%d jumps=%d airborne=%d chute=%d landing=%d water=%d resourceTargets=%d rays=%d",
         stats.attempts, stats.exits, stats.nativeExits, stats.drops, stats.jumps, counts.FreeFall + counts.Parachuting,
-        stats.chutes, stats.landed, stats.waterLandings, stats.airRays))
+        stats.chutes, stats.landed, stats.waterLandings, stats.airResources, stats.airRays))
     if counts.OnPlane > 0 or counts.FreeFall + counts.Parachuting > 0 or not stats.reportedLanding then
         log(string.format("Firestorm schedule: elapsed=%.2f firstExit=%.2f lastExit=%.2f presses=%d minDelay=%.2f maxDelay=%.2f",
             now-roundAt, stats.firstExit or -1, stats.lastExit or -1, stats.presses or 0, stats.minDelay or -1, stats.maxDelay or -1))

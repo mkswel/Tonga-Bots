@@ -368,13 +368,44 @@ end
 -- The vault limits for a low obstacle (Steering's window press): wide (a fence has no frame), short.
 local LOW_OBSTACLE_VAULT = { width = 1.5, depth = 0.5, cosMax = math.cos(math.rad(50)) }
 
--- Window / vault shortcuts: off for playing bots (failed ones left bots facing an opening under fire); passive test
--- bots still take them. Steering's long-stuck window escape is separate.
+-- Window / vault shortcuts: limited to passive bots and calm on-foot Firestorm movement after earlier failed jumps
+-- left bots facing an opening under fire. Steering's long-stuck window escape is separate.
 local SHORTCUTS = false
+
+local function windowShortcutsFor(bot)
+    local combat = bot.combat
+    local field = bot.dakar
+    return SHORTCUTS or bot.passive or (field and field.state == "Alive" and combat
+        and not combat.targetVisible and (combat.attackerTimer or 0) <= 0)
+end
+
+-- Firestorm resource routes can deliberately keep the item as their goal when a recognized window lies between the bot
+-- and the loot. Use that stored opening even when the navmesh route only adds a small detour through the nearest door.
+local function takeLootWindow(bot, nav, feet)
+    local field = bot.dakar
+    local entry = field and field.windowRoute and field.windowEntry
+    if not entry or not windowShortcutsFor(bot) or bot.steer.windowTimer > 0 or bot.steer.water.swimming
+        or (Windows.IsFailed and Windows.IsFailed(entry.key)) then
+        return false
+    end
+    local distance = flatDistance(feet, entry.wall)
+    if distance < 1.1 or distance > 18 then
+        return false
+    end
+    Steering.TakeWindow(bot, entry.wall, entry.dx, entry.dz, entry.key, entry.info)
+    Stats.Add("windowShortcuts")
+    Log.Limited("window shortcut", string.format("%s: Firestorm loot route uses the window at [%.1f, %.1f]",
+        bot.name, entry.wall.x, entry.wall.z))
+    nav.windowCheckedGoal = nav.goal
+    return true
+end
 
 -- A path that detours round (via a door or street) where a window or vaultable wall/fence is straight ahead.
 local function considerWindow(bot, nav, feet)
-    local allowWindow = SHORTCUTS or bot.passive
+    if takeLootWindow(bot, nav, feet) then
+        return
+    end
+    local allowWindow = windowShortcutsFor(bot)
     local calmShortcut = LocalNav.IsCalmForShortcut(bot)
     if (not allowWindow and not calmShortcut) or bot.steer.windowTimer > 0 or bot.steer.water.swimming then
         return
@@ -981,9 +1012,14 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
         clearLevelState(nav)
     end
     local feet = transform.trans
+    local field = bot.dakar
+    if field and field.state == "Alive" and field.windowRoute and field.item then
+        goal = field.item.at
+    end
     local callerGoal = goal
     -- A goal in or by the game's water, or one bots couldn't reach, onto ground toward the bot (Water.DryGoal).
     goal = Water.DryGoal(bot, feet, goal)
+    takeLootWindow(bot, nav, feet)
     local team = bot.player and bot.player.teamId
     local realGoal = goal
     nav.retryTimer -= deltaTime
@@ -1152,13 +1188,14 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     if #nav.path == 0 then
         nav.onStairs = false
         bot.steer.onStairs = false
+        takeLootWindow(bot, nav, feet)
         -- The feet can enter deep water between swim samples. A pending path must still steer at the destination.
         local waitLimit = bot.dakar and (bot.dakar.rotating or bot.dakar.search) and 0.25 or 1.5
         local waiting = nav.request ~= 0 and nav.waitTimer < waitLimit and goalDistance > 8
         local wetMove = bot.steer.water and (bot.steer.water.swimming or bot.steer.water.crossing
             or (waiting and Water.InWater(feet.x, feet.y, feet.z)))
         -- Walking straight at a near goal with no path yet: take a window on the straight line, once per goal.
-        if (SHORTCUTS or bot.passive) and goalDistance < 14 and nav.windowCheckedGoal ~= nav.goal and bot.steer.windowTimer <= 0
+        if windowShortcutsFor(bot) and goalDistance < 14 and nav.windowCheckedGoal ~= nav.goal and bot.steer.windowTimer <= 0
             and not wetMove then
             nav.windowCheckedGoal = nav.goal
             local wall, dx, dz, key, window = Windows.Across(feet, goal)

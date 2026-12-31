@@ -281,7 +281,7 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
 
     if self.dakar and Round.Locked() and self.dakar.state ~= "Alive" then
         local tf = soldier.worldTransform
-        if tf and tf.trans and Round.Air(self, tf, Clock.now, deltaTime, Steering, FALL_FLAGS) then
+        if tf and tf.trans and Round.Air(self, tf, Clock.now, deltaTime, Steering, FALL_FLAGS, Water) then
             self:ApplyInput()
             return
         end
