@@ -1,10 +1,11 @@
--- A shared Firestorm resource index. Keep vectors and expiry times, never
--- target a player position or hold on to a gameplay entity as a destination.
+-- Shared Firestorm index. Navigate to positions. Recheck a valid engine
+-- handle for a claimed item, since a dropped weapon can move or disappear.
 local Resources = {}
 local sites, scans, cursor, nextRead, count, errors
 local cells, ring, writeAt, metrics, identityMap
-local knownInteractions, nextBlueprintRead
+local knownInteractions, nextBlueprintRead, pointWriteAt, lootScan, burstUntil, nextBurst
 local CELL, MAX_DETAILS = 32, 4096
+local MAX_POINTS = 768 -- keep the many static LootPoints from evicting live drops
 -- Firestorm loose loot uses an interaction entity with no display SID. The
 -- asset's InputAction is the normal interact action and its wide four metre
 -- usage volume distinguishes it from the two metre crate interactions.
@@ -17,26 +18,14 @@ local function optional(data,key)
     return data[key]
 end
 local function value(data,key)
+    if data==nil then return nil end
     local ok,result = pcall(optional,data,key)
     if ok then return result end
+    return nil
 end
 
 local function cellKey(x,z)
     return x*4096+z
-end
-
-local function explicitUnavailable(data)
-    if not data then return false end
-    for _,key in ipairs({"isEnabled","Enabled","isAvailable","IsAvailable","allowPickup","AllowPickup",
-        "canPickup","CanPickup","hasContent","hasAmmo"}) do
-        local present = value(data,key)
-        if present == false or present == 0 then return true end
-    end
-    for _,key in ipairs({"isEmpty","empty","isPickedUp","pickedUp","isConsumed","consumed","isDisabled","disabled"}) do
-        local present = value(data,key)
-        if present == true or present == 1 then return true end
-    end
-    return false
 end
 
 local function unavailable(entity,now)
@@ -49,15 +38,19 @@ local function unavailable(entity,now)
     if item then item.disabledAt,item.expires = now,now end
 end
 
+local positiveFlags = {"isEnabled","enabled","isAvailable","available","allowPickup","AllowPickup","canPickup","CanPickup"}
+local negativeFlags = {"isPickedUp","pickedUp","isConsumed","consumed","isDisabled","disabled","isEmpty","empty","hasContent"}
 local function entityEnabled(entity)
-    for _,key in ipairs({"isEnabled","enabled","isAvailable","available","allowPickup","AllowPickup","canPickup","CanPickup"}) do
+    for _,key in ipairs(positiveFlags) do
         local present = value(entity,key)
         if present == false or present == 0 then return false end
     end
-    for _,key in ipairs({"isPickedUp","pickedUp","isConsumed","consumed","isDisabled","disabled","isEmpty","empty","hasContent","hasAmmo"}) do
+    -- Many stock guns are deliberately empty on pickup. A lack of rounds
+    -- does not invalidate the weapon itself.
+    for _,key in ipairs(negativeFlags) do
         local present = value(entity,key)
-        if (key=="hasContent" or key=="hasAmmo") and (present == false or present == 0) then return false end
-        if key~="hasContent" and key~="hasAmmo" and (present == true or present == 1) then return false end
+        if key=="hasContent" and (present == false or present == 0) then return false end
+        if key~="hasContent" and (present == true or present == 1) then return false end
     end
     return true
 end
@@ -144,35 +137,26 @@ local function readLoot(entity)
     local metadata = {}
     local typedOk,typedValue = pcall(function() return raw:Is("LootItemEntityData") end)
     local typedLoot = typedOk and typedValue == true
-    local readField = value
     local hasDuration,hold = pcall(optional,data,"OverrideInteractionDuration")
-    if not hasDuration or type(hold)~="number" then hold=nil end
+    if not hasDuration or type(hold)~="number" or hold<=0 then hold=nil end
     local radius = value(data,"InteractionRadius")
     if type(radius)=="number" and radius>0 then metadata.distanceToInteract=radius end
-    if not metadata.distanceToInteract and typedLoot then
-        -- The shipped Firestorm loose-loot blueprint uses a four metre
-        -- interaction radius. Keep that radius for typed runtime loot. Test
-        -- and older wrapper objects that do not expose the asset type retain
-        -- the conservative close fallback below.
-        metadata.distanceToInteract = 4.0
-    end
+    metadata.automatic = value(data,"HasAutomaticAmmoPickup") == true
     local ok,skip = pcall(optional,data,"SuppressPickupOnInteract")
     if ok and (skip==true or skip==1) then return nil,nil,true end
-    local metaOk,value = pcall(optional,data,"VisualUnlockAsset")
-    if metaOk and value~=nil then
-        metadata.visualAsset=value
-        local isUnlockOk,isUnlock=pcall(function() return value:Is("SoldierWeaponUnlockAsset") end)
+    local visual = value(data,"VisualUnlockAsset")
+    if visual~=nil then
+        metadata.visualAsset=visual
+        local isUnlockOk,isUnlock=pcall(function() return visual:Is("SoldierWeaponUnlockAsset") end)
         if isUnlockOk and isUnlock and SoldierWeaponUnlockAsset then
-            local castOk,weapon=pcall(SoldierWeaponUnlockAsset,value)
+            local castOk,weapon=pcall(SoldierWeaponUnlockAsset,visual)
             if castOk then metadata.weaponAsset=weapon end
         end
     end
-    metaOk,value = pcall(optional,data,"WeaponClassForAmmo")
-    if metaOk and value~=nil then metadata.weaponClassForAmmo=value end
-    metaOk,value = pcall(optional,data,"AmmoType")
-    if metaOk and value~=nil then metadata.ammoType=value end
-    metaOk,value = pcall(optional,data,"AmmoPickupAmount")
-    if metaOk and type(value)=="number" then metadata.ammoAmount=value end
+    metadata.weaponClassForAmmo = value(data,"WeaponClassForAmmo")
+    metadata.ammoType = value(data,"AmmoType")
+    local amount = value(data,"AmmoPickupAmount")
+    if type(amount)=="number" then metadata.ammoAmount=amount end
     local interaction,baseInteraction=lootInteraction(entity,raw,data)
     for _,field in ipairs(INTERACTION_FIELDS) do
         local preferred=field[1]=="interactionDuration" and interaction or baseInteraction
@@ -193,28 +177,31 @@ local function readLoot(entity)
                 fieldOk,fieldValue=pcall(optional,data,field[3])
             end
         end
-        if fieldOk and type(fieldValue)=="number" then metadata[field[1]]=fieldValue end
+        if fieldOk and type(fieldValue)=="number" and fieldValue>0 then
+            if field[1]=="distanceToInteract" and metadata.distanceToInteract then
+                fieldValue=math.min(fieldValue,metadata.distanceToInteract)
+            end
+            metadata[field[1]]=fieldValue
+        end
     end
-    local constraints = interactionConstraints(data) or interactionConstraints(raw)
+    local constraints = interactionConstraints(interaction) or interactionConstraints(baseInteraction)
+        or interactionConstraints(data) or interactionConstraints(raw)
     if constraints then
         metadata.inputAction = value(constraints,"InputAction")
-        metadata.distanceToInteract = metadata.distanceToInteract
-            or value(constraints,"UseWithinRadius")
+        local useRadius = value(constraints,"UseWithinRadius")
+        if type(useRadius)=="number" and useRadius>0 then
+            metadata.distanceToInteract = math.min(metadata.distanceToInteract or useRadius,useRadius)
+        end
         metadata.maxLookAtAngle = metadata.maxLookAtAngle
             or value(constraints,"UseWithinAngle")
     end
     if metadata.inputAction == nil then
         metadata.inputAction = FIRESTORM_LOOT_INPUT_ACTION
     end
-    -- Loot interaction assets carry a local use transform. Using its point
-    -- keeps the ray on the pickup prompt instead of the world origin or the
-    -- supporting floor. Prefer the explicit local-point field, then the
-    -- interaction transform exposed by older builds.
-    local point = readField(interaction,"UsePointLocal") or readField(baseInteraction,"UsePointLocal")
-    if not point then
-        local localTransform = readField(interaction,"Transform") or readField(baseInteraction,"Transform")
-        point = localTransform and readField(localTransform,"trans")
-    end
+    -- Only UsePointLocal is a local offset. The entity transform already
+    -- includes placement of its prefab in the world.
+    local point = value(interaction,"UsePointLocal") or value(baseInteraction,"UsePointLocal")
+        or value(data,"UsePointLocal")
     if point and type(point.x)=="number" and type(point.y)=="number" and type(point.z)=="number" then
         local tf = value(entity,"transform")
         if tf and tf.right and tf.up and tf.forward and tf.trans then
@@ -226,19 +213,33 @@ local function readLoot(entity)
     end
     local armorOk, armor = pcall(function() return raw:Is("ArmorVestLootItemEntityData") end)
     if armorOk and armor then return "vest",hold,nil,metadata end
-    local value = data.LootType
-    local kind = type(value)=="number" and types[value] or nil
+    local lootType = value(data,"LootType")
+    local kind = type(lootType)=="number" and types[lootType] or nil
     if not kind then
-        local symbol = string.lower(tostring(value or "")):match("lootpickuptype[_%.]([%a_]+)")
+        local symbol = string.lower(tostring(lootType or "")):match("lootpickuptype[_%.]([%a_]+)")
         if symbol then symbol = symbol:gsub("[^a-z]", "") end
         if symbol == "armorvest" then kind = "vest" end
         for _,name in pairs(types) do if name==symbol then kind=name end end
     end
     if not kind then
-        local name = string.lower(tostring(data.LootGroupNameSid or ""))
+        local name = string.lower(tostring(value(data,"LootGroupNameSid") or ""))
         if name:find("armorvest",1,true) then kind = "vest" end
         for _,v in pairs(types) do
             if not kind and v~="group" and name:find(v,1,true) then kind=v end
+        end
+    end
+    if typedLoot and not metadata.distanceToInteract then
+        metadata.distanceToInteract = (kind=="ammo" or kind=="backpack") and 2.5 or 4
+    end
+    if kind=="weapon" or kind=="sidearm" then
+        -- Stock pickups can have no VisualUnlockAsset. Only inspect the
+        -- unlock actually referenced by the pickup, never grant it here.
+        local entry = value(value(data,"Weapons"),1)
+        local unlock = value(entry,"UnlockWeaponAndSlot")
+        local weapon = value(unlock,"Weapon")
+        if weapon and SoldierWeaponUnlockAsset then
+            local castOk,asset=pcall(SoldierWeaponUnlockAsset,weapon)
+            if castOk and asset then metadata.weaponAsset=asset end
         end
     end
     return kind or "unknown",hold,nil,metadata
@@ -266,25 +267,38 @@ end
 
 -- Keep exact horizontal AND vertical positions for the final approach.
 -- The strategic 60 m index alone loses every item behind the first one.
-local function detail(at, kind, scan, now, hold, metadata, identity)
+local function detail(at, kind, scan, now, hold, metadata, entity)
+    local identity = value(entity,"uniqueId")
     local cell = cellKey(math.floor(at.x/CELL),math.floor(at.z/CELL))
     local id = identity ~= nil and string.format("%s/%s",kind,tostring(identity))
         or string.format("%s/%d/%d/%d",kind,math.floor(at.x*2),math.floor(at.y*2),math.floor(at.z*2))
     local bucket = cells[cell]
     local item = bucket and bucket[id]
+    local previous = identity and identityMap[tostring(identity)]
+    if previous and previous.cell~=cell and previous.kind==kind then
+        previous.disabledAt,previous.expires,previous.owner,previous.reserved,previous.source = now,now,nil,nil,nil
+    end
     if not item then
-        writeAt = writeAt%MAX_DETAILS+1
-        local old = ring[writeAt]
+        local slot
+        if scan.kind=="ServerLootPoint" then
+            pointWriteAt = pointWriteAt%MAX_POINTS+1
+            slot = MAX_DETAILS-MAX_POINTS+pointWriteAt
+        else
+            writeAt = writeAt%(MAX_DETAILS-MAX_POINTS)+1
+            slot = writeAt
+        end
+        local old = ring[slot]
         if old then
+            if old.identity and identityMap[old.identity]==old then identityMap[old.identity]=nil end
             local row = cells[old.cell]
             row[old.id] = nil
             if not next(row) then cells[old.cell] = nil end
             old.expires = 0
-            old.owner = nil
+            old.owner,old.source = nil,nil
         end
         item = {id=id,cell=cell,kind=kind,at=at,scan=scan,born=now,
             identity=identity ~= nil and tostring(identity) or nil}
-        ring[writeAt] = item
+        ring[slot] = item
         cells[cell] = cells[cell] or {}
         cells[cell][id] = item
         if item.identity then identityMap[item.identity] = item end
@@ -298,10 +312,24 @@ local function detail(at, kind, scan, now, hold, metadata, identity)
     if item.waterAt and (item.at.x-at.x)^2+(item.at.y-at.y)^2+(item.at.z-at.z)^2>1 then
         item.waterAt,item.deep = nil,nil
     end
+    if item.consumed then
+        -- A later spawn may reuse a quantized position without a unique ID.
+        -- Require a complete pass with no item there before reusing it.
+        if item.identity or scan.completed<=item.seen then
+            item.seen = scan.pass
+            return item
+        end
+        item.consumed,item.blocked,item.born = nil,nil,now
+    end
+    item.disabledAt = nil
     item.at,item.scan,item.seen,item.expires = at,scan,scan.pass,now+45
-    if type(hold)=="number" and hold>0 then item.hold=math.min(hold,30) end
+    item.source = identity and value(entity,"isValid")==true and entity or nil
+    if item.identity then identityMap[item.identity]=item end
+    item.loose = scan.kind=="ServerLootItemEntity" or scan.kind=="ServerArmorVestLootItemEntity"
+    item.hold = type(hold)=="number" and hold>0 and math.min(hold,30) or nil
     if metadata then
         item.aimAt=metadata.aimAt
+        item.automatic=metadata.automatic
         item.visualAsset=metadata.visualAsset
         item.weaponAsset=metadata.weaponAsset
         item.weaponClassForAmmo=metadata.weaponClassForAmmo
@@ -323,6 +351,7 @@ local function detail(at, kind, scan, now, hold, metadata, identity)
     if kind=="weapon" or kind=="sidearm" then metrics.gunReads += 1 end
     if kind=="ammo" then metrics.ammoReads += 1 end
     if kind == "unknown" then metrics.unknown += 1 end
+    return item
 end
 
 local function captureProgress(point)
@@ -348,7 +377,30 @@ function Resources.Available(item, now)
         and item.seen >= item.scan.completed and (item.blocked or 0) <= now
 end
 
-function Resources.Nearby(s, feet, now, scoreItem, allowed, water)
+-- Sample a selected live position at most five times per second.
+-- A fresh scan will re-index a drop which rolled into a different cell.
+function Resources.Refresh(item,now)
+    if not Resources.Available(item,now) then return false end
+    local source = item.source
+    if not source or now < (item.checkAt or 0) then return true end
+    item.checkAt = now+0.2
+    if value(source,"isValid")==true and tostring(value(source,"uniqueId"))==item.identity
+        and entityEnabled(source) then
+        local tf = value(source,"transform")
+        local p = tf and tf.trans
+        if p and vector.magnitude(p-item.at)<=6
+            and cellKey(math.floor(p.x/CELL),math.floor(p.z/CELL))==item.cell then
+            if item.aimAt then item.aimAt += p-item.at end
+            item.at = p
+            return true
+        end
+    end
+    item.disabledAt,item.expires,item.owner,item.reserved,item.source = now,now,nil,nil,nil
+    metrics.unavailable += 1
+    return false
+end
+
+function Resources.Nearby(s, feet, now, scoreItem, allowed, water, box)
     local cx,cz = math.floor(feet.x/CELL),math.floor(feet.z/CELL)
     local best,score
     for x=cx-1,cx+1 do
@@ -358,12 +410,14 @@ function Resources.Nearby(s, feet, now, scoreItem, allowed, water)
             for _,item in pairs(row) do
                 if not Resources.Available(item,now)
                     or (item.reserved and item.reserved > now and item.owner ~= s) then continue end
+                if box and (not item.loose or item.born<box.started or vector.magnitude(item.at-box.at)>8
+                    or math.abs(item.at.y-box.at.y)>2) then continue end
                 local delta = item.at-feet
                 local d = delta.x^2+delta.z^2+delta.y^2*3
                 if d > CELL^2 or math.abs(delta.y)>7 then continue end
                 local cost = scoreItem(s,item.kind,now)
                 if cost and (not score or d+cost < score) and allowed(feet,item.at,now)
-                    and not isDeep(item,now,water) then
+                    and not isDeep(item,now,water) and Resources.Refresh(item,now) then
                     best,score = item,d+cost
                 end
             end
@@ -386,17 +440,25 @@ end
 -- empty visual position during that gap.
 function Resources.Disable(item, now, radius)
     if not item then return end
+    item.consumed,item.disabledAt,item.expires = true,now,now
+    item.owner,item.reserved,item.source = nil,nil,nil
     radius = radius or 1.5
     local cx,cz = math.floor(item.at.x/CELL),math.floor(item.at.z/CELL)
     for x=cx-1,cx+1 do
         for z=cz-1,cz+1 do
             for _,other in pairs(cells[cellKey(x,z)] or {}) do
-                local sameKind = other.kind == item.kind
-                    or (item.kind=="weapon" and (other.kind=="sidearm" or other.kind=="unknown"))
-                    or (item.kind=="sidearm" and (other.kind=="weapon" or other.kind=="unknown"))
+                -- A crate commonly drops several weapons together. Do not
+                -- discard independent pickups just because they are close.
+                local sameEntity = item.identity and other.identity==item.identity
+                local prompt = not other.loose and (other.kind==item.kind or other.kind=="unknown")
                 local delta = other.at-item.at
-                if sameKind and delta.x*delta.x+delta.y*delta.y+delta.z*delta.z <= radius*radius then
-                    other.disabledAt,other.expires,other.owner,other.reserved = now,now,nil,nil
+                if (sameEntity or prompt) and vector.magnitude(delta)<=radius then
+                    other.owner,other.reserved = nil,nil
+                    if sameEntity then
+                        other.consumed,other.disabledAt,other.expires,other.source = true,now,now,nil
+                    else
+                        other.blocked = math.max(other.blocked or 0,now+15)
+                    end
                 end
             end
         end
@@ -411,8 +473,8 @@ function Resources.ContainerOpened(item,started,now)
     for x=cx-1,cx+1 do
         for z=cz-1,cz+1 do
             for _,other in pairs(cells[cellKey(x,z)] or {}) do
-                if other.kind~="container" and other.born>started and Resources.Available(other,now)
-                    and vector.magnitude(other.at-item.at)<8 then return true end
+                if other.loose and other.born>started and Resources.Available(other,now)
+                    and math.abs(other.at.y-item.at.y)<=2 and vector.magnitude(other.at-item.at)<8 then return true end
             end
         end
     end
@@ -529,16 +591,11 @@ local function interactionMetadata(entity,at,kind)
         or value(data,"UseWithinAngle")
         or value(wrapper,"MaxLookAtAngle")
     local localPoint = value(data,"UsePointLocal") or value(wrapper,"UsePointLocal")
-    if not localPoint then
-        local localTransform = value(data,"Transform") or value(wrapper,"Transform")
-        localPoint = localTransform and value(localTransform,"trans")
-    end
     if localPoint and type(localPoint.x)=="number" and type(localPoint.y)=="number" and type(localPoint.z)=="number"
         and entity.transform and entity.transform.right and entity.transform.up and entity.transform.forward then
         metadata.aimAt = at + entity.transform.right*localPoint.x
             + entity.transform.up*localPoint.y + entity.transform.forward*localPoint.z
     end
-    if kind~="container" then metadata.aimAt = at+vector.create(0,0.15,0) end
     return hold,metadata
 end
 
@@ -548,11 +605,14 @@ end
 
 function Resources.Reset()
     cells, ring, identityMap, writeAt = {}, {}, {}, 0
+    pointWriteAt,burstUntil,nextBurst = 0,0,0
     knownInteractions,nextBlueprintRead = {},0
     metrics = {details=0,unknown=0,attempts=0,confirmed=0,doors=0,heal=0,plate=0,recover=0,
         gunReads=0,ammoReads=0,suppressed=0,hints=0,unplaced=0,gunTries=0,ammoTries=0,
         containerTries=0,containerGains=0,presses=0,retries=0,timeouts=0,gunGains=0,ammoGains=0,blocked=0,unavailable=0,
         selected=0,aimChecks=0,aimPasses=0,inputReady=0,interactionEntities=0,
+        handoffs=0,looseBlocked=0,loosePresses=0,levelChecks=0,levelSeen=0,slotChanges=0,autoGains=0,
+        looseChecks=0,looseSeen=0,gunNoList=0,gunNoSlots=0,gunNoChange=0,lootErrors=0,
         visualAssets=0,weaponAssets=0,ammoClasses=0,ammoTypes=0,interactionDistances=0,
         interactionAngles=0,interactionDurations=0}
     sites, cursor, nextRead, count, errors = {}, 0, 0, 0, 0
@@ -569,6 +629,16 @@ function Resources.Reset()
         {kind="ServerLootPoint", read=lootPoint, at=30},
     }
     for _,scan in ipairs(scans) do scan.pass,scan.completed = 1,0 end
+    lootScan = scans[5]
+end
+
+-- Share the existing twelve-entity budget across all opened crates. Do not
+-- rewind a running iterator or displace every other resource type.
+function Resources.ExpectDrops(now)
+    burstUntil = now+3
+    if not lootScan.iterator and lootScan.at<=now+5 then
+        lootScan.at = math.min(lootScan.at,now+0.25)
+    end
 end
 
 local function readBlueprints(now)
@@ -599,6 +669,7 @@ local function readBlueprints(now)
 end
 
 local function record(tf, rank, now, scan, entity, hint)
+    local anchor
     local at = tf and tf.trans
     if not at or math.abs(at.x) > 32000 or math.abs(at.z) > 32000
         or at.y < -150 or at.y > 800 or (at.x == 0 and at.z == 0) then
@@ -612,17 +683,19 @@ local function record(tf, rank, now, scan, entity, hint)
             hold,lootMetadata = interactionMetadata(entity,at,kind)
             metrics.hints += 1
         else
-            local ok,value,duration,suppress,metadata = pcall(readLoot,entity)
+            local ok,lootKind,duration,suppress,metadata = pcall(readLoot,entity)
+            if not ok then metrics.lootErrors += 1 end
             if ok and suppress then
                 metrics.suppressed += 1
                 return false
             end
-            kind,hold = ok and value or "unknown",duration
+            kind,hold = ok and lootKind or "unknown",duration
             if ok then lootMetadata=metadata end
             if scan.kind == "ServerArmorVestLootItemEntity" then kind="vest" end
         end
         if kind ~= "melee" and kind ~= "group" then
-            detail(at,kind,scan,now,hold,lootMetadata,value(entity,"uniqueId"))
+            anchor = detail(at,kind,scan,now,hold,lootMetadata,entity)
+            if not Resources.Available(anchor,now) then return end
             -- Promote a cluster on the same floor without an extra
             -- entity sweep. Count each item once per iterator pass.
             local key = string.format("%d/%d/%d",math.floor(at.x/16),math.floor(at.y/3),math.floor(at.z/16))
@@ -639,7 +712,8 @@ local function record(tf, rank, now, scan, entity, hint)
         end
     elseif rank==3 and hint=="container" then
         local hold,metadata = interactionMetadata(entity,at,hint)
-        detail(at,"container",scan,now,hold,metadata,value(entity,"uniqueId"))
+        anchor = detail(at,"container",scan,now,hold,metadata,entity)
+        if not Resources.Available(anchor,now) then return end
     end
     -- Coalesce dense collections of pickups. A special site can displace
     -- ordinary loot even if all slots are occupied.
@@ -651,11 +725,11 @@ local function record(tf, rank, now, scan, entity, hint)
         key = "capture/"..tostring(value(entity,"uniqueId") or key)
     end
     local before = sites[key]
-    if before and before.expires > now and before.rank > rank then return end
+    if before and Resources.Valid(before,now) and before.rank > rank then return end
     if not before and count >= 192 then
         local victim, oldest
         for k, site in pairs(sites) do
-            if (site.expires <= now or site.rank < rank) and (not oldest or site.expires < oldest) then
+            if (not Resources.Valid(site,now) or site.rank < rank) and (not oldest or site.expires < oldest) then
                 victim, oldest = k, site.expires
             end
         end
@@ -667,7 +741,7 @@ local function record(tf, rank, now, scan, entity, hint)
         if (before.at.x-at.x)^2+(before.at.y-at.y)^2+(before.at.z-at.z)^2>1 then
             before.waterAt,before.deep = nil,nil
         end
-        before.at = at
+        before.at,before.anchor = at,anchor
         before.expires = now + (rank == 3 and 18 or 45)
         if scan.read==capture then
             local point = CapturePointEntity(entity)
@@ -686,7 +760,7 @@ local function record(tf, rank, now, scan, entity, hint)
         end
         return
     end
-    local site = {key=key, at=at, rank=rank, expires=now + (rank == 3 and 18 or 45)}
+    local site = {key=key, at=at, anchor=anchor, rank=rank, expires=now + (rank == 3 and 18 or 45)}
     if scan.read==capture then
         local point = CapturePointEntity(entity)
         site.capture = true
@@ -712,15 +786,15 @@ local function scanBatch(scan, now)
         local entity = it and it:Next()
         if not entity then
             for _,record in pairs(ring) do
-                if record.scan==scan and record.seen<scan.pass then
-                    record.disabledAt = record.disabledAt or now
-                    record.owner,record.reserved = nil,nil
+                if record.scan==scan and record.seen<scan.pass and not record.disabledAt then
+                    record.disabledAt = now
+                    record.owner,record.reserved,record.source = nil,nil,nil
                     metrics.unavailable = (metrics.unavailable or 0) + 1
                 end
             end
             scan.density,scan.densityCount = nil,0
             scan.completed,scan.pass = scan.pass,scan.pass+1
-            scan.iterator, scan.at = nil, now+5
+            scan.iterator, scan.at = nil, now+((scan==lootScan and now<burstUntil) and 0.6 or 5)
             break
         end
         if entity.isValid ~= false and entityEnabled(entity) then
@@ -734,7 +808,7 @@ local function scanBatch(scan, now)
                 -- immediately instead of waiting for the next full pass.
                 markUnavailable(entity,now)
             end
-        elseif entity.isValid ~= false then
+        else
             markUnavailable(entity,now)
         end
     end
@@ -745,8 +819,13 @@ function Resources.Update(now, pressure)
     nextRead = now + 0.08*(1 + pressure)
     readBlueprints(now)
     for _=1,#scans do
-        cursor = cursor%#scans+1
-        local scan = scans[cursor]
+        local scan
+        if now<burstUntil and now>=nextBurst and now>=lootScan.at and pressure<0.75 then
+            scan,nextBurst = lootScan,now+0.2*(1+pressure)
+        else
+            cursor = cursor%#scans+1
+            scan = scans[cursor]
+        end
         if now >= scan.at then
             if not pcall(scanBatch, scan, now) then
                 scan.density,scan.densityCount = nil,0
@@ -761,7 +840,7 @@ end
 function Resources.Count(now)
     local active, specialCount = 0, 0
     for _, site in pairs(sites) do
-        if site.expires > now and (not site.capture or (site.enabled and not site.locked)) then
+        if Resources.Valid(site,now) and (not site.capture or (site.enabled and not site.locked)) then
             active += 1
             if site.rank == 3 then specialCount += 1 end
         end
@@ -771,6 +850,15 @@ end
 
 function Resources.Valid(site, now)
     return sites[site.key] == site and site.expires > now
+        and (not site.anchor or Resources.Available(site.anchor,now))
+end
+
+function Resources.Follow(site,now)
+    if not Resources.Valid(site,now) then return false end
+    if not site.anchor then return true end
+    if not Resources.Refresh(site.anchor,now) then return false end
+    site.at = site.anchor.at
+    return true
 end
 
 function Resources.CaptureComplete(site, team)
@@ -796,7 +884,7 @@ function Resources.Pick(s, feet, now, allowed, water)
     plan.recent = recent
     for _, site in pairs(sites) do
         local d = distance2(feet,site.at)
-        if site.expires <= now or (recent[site.key] or 0) > now or (d < 14^2 and not site.capture)
+        if not Resources.Valid(site,now) or (recent[site.key] or 0) > now or (d < 14^2 and not site.capture)
             or (site.capture and (site.controlled or not site.enabled or site.locked or site.captureEnabled == false))
             or d > (site.rank == 3 and 650^2 or 350^2) or not allowed(feet,site.at,now)
             or isDeep(site,now,water) then continue end

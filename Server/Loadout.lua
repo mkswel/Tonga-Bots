@@ -91,8 +91,12 @@ function Loadout.Build(kit, class, firestorm, snapshot)
     if not parts or #parts == 0 then
         return nil
     end
+    local nativeDakar = firestorm and nameOf(kit):lower():match("_dakar$") ~= nil
     for index, part in ipairs(parts) do
         local slot = index - 1
+        -- The Dakar kit owns the objective and squad utility entries.
+        -- NoGadget1 is not an empty choice for either of these slots.
+        if nativeDakar and (slot == 8 or slot == 10) then continue end
         local options, empty = {}, nil
         local hasWeapon = false
         for _, raw in ipairs(part.SelectableUnlocks or {}) do

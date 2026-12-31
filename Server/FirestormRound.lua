@@ -741,7 +741,7 @@ function Round.Search(bot, feet, now, water)
     s.seeking = s.site ~= nil
     if s.site and Resources.CaptureComplete(s.site,bot.player.teamId) then
         abandon(s, now, true)
-    elseif s.site and (not Resources.Valid(s.site, now) or not Round.CanRoam(feet, s.site.at, now)
+    elseif s.site and (not Resources.Follow(s.site, now) or not Round.CanRoam(feet, s.site.at, now)
         or (s.site.capture and (not s.site.enabled or s.site.locked or s.site.captureEnabled==false))
         or Resources.IsDeep(s.site,now,water)) then
         abandon(s, now, false)
@@ -978,11 +978,23 @@ function Round.Report(now, bots, elapsed)
     local rotating, outside, aircraft = 0, 0, 0
     local edge, stopped, noGoal, exploring = 0, 0, 0, 0
     local armed, empty, moving, held, approaching = 0, 0, 0, 0, 0
+    local sampled,components,readable,primary,secondary,placeholders,unknown,rounds = 0,0,0,0,0,0,0,0
     for id in pairs(transports) do if id ~= "route" then aircraft += 1 end end
     for _, bot in ipairs(bots) do
         local s = bot.dakar
         if s and counts[s.state] then counts[s.state] += 1 end
         if s and s.state == "Alive" then
+            local inv = s.inv
+            if inv and inv.mask then
+                sampled += 1
+                if inv.component then components += 1 end
+                if inv.readable then readable += 1 end
+                if inv.mask%2==1 then primary += 1 end
+                if inv.mask%4>=2 then secondary += 1 end
+                placeholders += inv.placeholders
+                unknown += inv.unknown
+                rounds += inv.rounds
+            end
             if s.armed then armed += 1
             elseif s.inv and (s.inv.firearms or 0)>0 then empty += 1 end
             if s.walking then moving += 1 end
@@ -1030,6 +1042,10 @@ function Round.Report(now, bots, elapsed)
             empty,m.selected,m.interactionEntities,m.aimPasses,m.aimChecks,m.inputReady,m.gunReads,m.ammoReads,m.hints,m.suppressed,m.unplaced,m.visualAssets,m.weaponAssets,m.ammoTypes,m.ammoClasses,
             m.interactionDistances,m.interactionAngles,m.interactionDurations,
             m.gunTries,m.ammoTries,m.containerTries,m.containerGains,m.presses,m.retries,m.timeouts,m.gunGains,m.ammoGains,m.blocked))
+        log(string.format("Firestorm inventory: sampled=%d components=%d lists=%d primary=%d secondary=%d placeholders=%d unknownSlots=%d rounds=%d handoffs=%d looseBlocked=%d loosePresses=%d levels=%d/%d looseLevels=%d/%d slotChanges=%d autoGains=%d gunNoList=%d gunNoSlots=%d gunNoChange=%d lootErrors=%d",
+            sampled,components,readable,primary,secondary,placeholders,unknown,rounds,m.handoffs,m.looseBlocked,
+            m.loosePresses,m.levelSeen,m.levelChecks,m.looseSeen,m.looseChecks,m.slotChanges,m.autoGains,
+            m.gunNoList,m.gunNoSlots,m.gunNoChange,m.lootErrors))
     end
     table.clear(peaks)
     worst = 0

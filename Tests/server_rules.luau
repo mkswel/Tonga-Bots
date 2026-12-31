@@ -424,6 +424,14 @@ do
     settings.EnableMeleeWeapons = false
     plan = loadout.Build(dakar, 'Medic', true, rules.Get())
     check(equipped(plan, 7).Name:find('NoMeleeWeapon'), 'Firestorm honors disabled melee')
+    local native = kit('Gameplay/Kits/CombatRoles/AlliedMedic_Base_Dakar', {
+        [0] = { legal }, [1] = { legal }, [7] = { knife }, [8] = { legal }, [10] = { legal }
+    })
+    plan = loadout.Build(native, 'Medic', true, rules.Get())
+    check(equipped(plan, 0).Name:find('NoPrimaryWeapon') and equipped(plan, 1).Name:find('NoSecondaryWeapon'),
+        'Dakar starts with both gun slots empty')
+    check(not equipped(plan, 8) and not equipped(plan, 10), 'Dakar utility defaults stay under native control')
+    check(equipped(plan, 7).Name:find('NoMeleeWeapon'), 'Dakar still enforces the melee rule')
 end
 print('PASS random filtering, obsolete assets and Firestorm restrictions')
 

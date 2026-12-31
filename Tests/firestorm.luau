@@ -891,6 +891,131 @@ do
     assert(index.ContainerOpened(selected,1,14.5),"disabled crate with new nearby loot confirms opening")
     local pickup=assert(index.Nearby({},vector.create(101,0,0),14.5,function(_,kind) return kind=="weapon" and 0 end,yes))
     assert(pickup.hold==0.7 and pickup.distanceToInteract==2.5,"boolean override is not a duration and inherited interaction radius must be read")
+    -- This crate keeps its prompt when the gun drops. Exercise the real
+    -- controller with a simulated delayed inventory and measured body yaw.
+    local actor=unit(11,1)
+    start({actor})
+    local s=actor.dakar
+    s.state="Alive"
+    actor.combat,actor.steer,actor.order={attackerTimer=0,lastSeenTimer=0},{},{kind="roam"}
+    local forward=vector.create(1,0,0)
+    local tf={trans=vector.create(100,0,0),forward=forward}
+    local function part(name,n)
+        return {data={Is=no,Name=name},primaryAmmo=n,secondaryAmmo=0}
+    end
+    local parts={part("NoPrimaryWeapon",0),part("NoSecondaryWeapon",0)}
+    parts[11],parts[12]=part("SquadLeaderRadio",20),part("HealingItem",1)
+    local soldier={health=100,maxHealth=100,pose=0,weaponsComponent={weapons=parts,currentWeaponSlot=7}}
+    env.EntryInputActionEnum={EIAInteract=5}
+    env.SoldierWeaponData=function(data) return data end
+    local down=false
+    actor.player.GetInputLevels=function() return {[5]=down and 1 or 0} end
+    testPerception.IsSightBlocked=no
+    box.isEnabled,box.isValid,boxData.HoldInteractionTime=true,true,0.8
+    boxData.Transform={trans=vector.create(101,0.75,0)}
+    table.clear(loose)
+    local function step(t)
+        index.Update(t,0)
+        actor.action,actor.move={interact=false},{forward=0,strafe=0}
+        field.Prepare(actor,soldier,t)
+        field.Decide(actor,soldier,tf,{},nil,t,0.1,{})
+        if actor.action.interact and not down then field.Pressed(actor) end
+        down=actor.action.interact
+    end
+    for i=1,16 do step(i/10) end
+    local m=index.Metrics()
+    assert(s.inv.medicine==11 and s.inv.rounds==0 and s.inv.placeholders==2 and not s.armed)
+    assert(down and s.item==s.drop.box and m.presses==1 and m.confirmed==0)
+    local at=vector.create(103.5,0,0)
+    gun.isValid,gun.hasAmmo=true,false
+    gun.transform={trans=at,forward=forward,up=vector.create(0,1,0),right=vector.create(0,0,1)}
+    gun.data.InteractionRadius=4
+    gun.data.InteractionUsageConstraints={UseWithinRadius=4,UseWithinAngle=75}
+    gun.data.UsePointLocal=vector.create(0,0.09,0)
+    loose[1]=gun
+    for i=17,35 do
+        step(i/10)
+        if m.handoffs==1 then break end
+    end
+    assert(not down and m.handoffs==1 and m.containerGains==0 and m.confirmed==0,
+        "a live crate must release onto fresh loot without claiming a successful opening")
+    assert(s.item.kind=="weapon" and s.item.distanceToInteract==4 and s.item.aimAt==at+gun.data.UsePointLocal)
+    step(3.6)
+    assert(actor.move.forward>0 and not down,"walk inside the four-metre radius")
+    tf.trans,tf.forward=vector.create(102,0,0),-forward
+    for i=37,40 do step(i/10) end
+    assert(not down and m.presses==1,"commanded yaw cannot certify a backwards body")
+    tf.forward=forward
+    testPerception.IsSightBlocked=yes
+    for i=41,44 do step(i/10) end
+    assert(not down and m.looseBlocked>0,"solid walls must prevent use")
+    testPerception.IsSightBlocked=function(_,to) return to.y<0.6 end
+    for i=45,51 do step(i/10) end
+    assert(down and m.loosePresses==1 and m.gunTries==1 and m.looseSeen==1 and m.confirmed==0)
+    assert(math.abs(actor.steer.viewPitch-math.atan2(0.09-1.6,1.5))<0.001,"aim at local point on ground")
+    parts[12]=part("HealingItem",3)
+    parts[1]=part("NoPrimaryWeapon",0)
+    step(5.2)
+    assert(m.confirmed==0 and m.slotChanges==0 and not s.armed,"new wrappers and medical stock cannot grant guns")
+    gun.isValid=false
+    step(5.4)
+    assert(not s.item and s.pending and not down,"keep only the pending confirmation after despawn")
+    parts[2]=part("EmptySidearm",0)
+    parts[2].data.Is=function(_,key)
+        if key=="HealingItemData" then error("optional host type unavailable") end
+        return key=="SoldierWeaponData"
+    end
+    parts[2].data.WeaponFiring={PrimaryFire={Shot={ProjectileData=typed("BulletEntityData",{})}}}
+    step(5.8)
+    assert(m.gunGains==1 and m.slotChanges==1 and s.inv.firearms==1 and not s.armed)
+    testPerception.IsSightBlocked=no
+    loose[1]={uniqueId=902,isValid=true,transform={trans=at},data=typed("LootItemEntityData",
+        {LootType=4,HasAutomaticAmmoPickup=true,InteractionRadius=2.5})}
+    index.ExpectDrops(5.8)
+    for i=59,90 do
+        step(i/10)
+        if s.auto then break end
+    end
+    assert(s.auto and not down and actor.move.forward>0)
+    local last=s.auto.untilAt-0.75
+    loose[1].isValid=false
+    step(last+0.21)
+    parts[2].secondaryAmmo=12
+    step(last+0.72)
+    assert(s.armed and s.inv.rounds==12 and m.autoGains==1 and m.ammoGains==1 and m.confirmed==2)
+    assert(m.presses==2 and m.levelSeen==2 and m.lootErrors==0)
+    field.Cancel(actor,last+1)
+    assert(not s.drop and not s.auto and not s.pending)
+    env.SoldierWeaponData,env.EntryInputActionEnum,testPerception.IsSightBlocked=nil,nil,nil
+    print("PASS live crate release, independent alignment, occlusion, empty sidearm and late automatic ammo")
+    index.Reset()
+    box.isEnabled=false
+    local unlock={Name="stock",Is=yes}
+    local function rifle(id,x)
+        return {uniqueId=id,isValid=true,transform={trans=vector.create(x,0,0)},
+            data=typed("LootItemEntityData",{LootType=0,Weapons={{UnlockWeaponAndSlot={Weapon=unlock}}}})}
+    end
+    loose[1],loose[2]=rifle(910,30),rifle(911,31)
+    for i=0,15 do index.Update(i/10,0) end
+    local feet=vector.create(29,0,0)
+    local function any() return 0 end
+    local first=assert(index.Nearby({},feet,1.6,any,yes))
+    assert(first.weaponAsset==unlock and not first.visualAsset)
+    index.Disable(first,1.6,1.75)
+    local other=assert(index.Nearby({},feet,1.7,any,yes))
+    assert(other.identity=="911" and other.owner,"another gun in the same pile must remain available")
+    local site=assert(index.Pick(s,vector.create(3,0,0),1.7,yes,testWater))
+    loose[2].transform.trans=vector.create(31.6,0,0)
+    assert(index.Follow(site,2) and site.at==loose[2].transform.trans)
+    loose[2].transform.trans=vector.create(32.5,0,0)
+    assert(not index.Follow(site,2.3) and not other.owner,"do not chase stale positions across cells")
+    for i=24,75 do index.Update(i/10,0) end
+    other=assert(index.Nearby({},feet,7.6,any,yes))
+    assert(other.identity=="911" and other.at==loose[2].transform.trans)
+    loose[2].isPickedUp=true
+    assert(not index.Refresh(other,8) and not index.Nearby({},feet,8,any,yes))
+    assert(index.Count(8)==0,"consumed drops must stop advertising a strategic destination")
+    print("PASS adjacent weapons, nested unlock, moving loot and consumed strategic target removal")
     env.ResourceManager=nil
     print("PASS empty-SID crate discovery, native constraints, observable opening and boolean duration metadata")
 end
