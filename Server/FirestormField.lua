@@ -7,6 +7,7 @@ local Steering = require('Movement/Steering')
 local Water = require('Movement/Water')
 local Windows = require('Movement/Windows')
 local Perception = require('Combat/Perception')
+local SquadLead = require('Objectives/SquadLead')
 local Field = {}
 
 local PICKUP_AIM_COS = math.cos(math.rad(1.0))
@@ -1104,6 +1105,16 @@ local function pickup(bot,soldier,tf,now,dt)
             local dx,dz=s.door.x-feet.x,s.door.z-feet.z
             Steering.Face(bot,tf,dx,dz,dt)
             bot.steer.viewPitch=math.atan2(s.door.y+1.05-feet.y-(s.eyeHeight or 1.6),math.max(0.4,flat(feet,s.door)))
+            -- DoorStep normally opens a barrier after movement. A loot route
+            -- can hold zero throttle at the threshold, so perform the same
+            -- native edge transition here while the view is already centred
+            -- on the door. The precise flag is set only after this call so
+            -- the generic door step remains available on the next tick.
+            if Doors.OpenAhead(bot,feet,dx,dz) then
+                s.doorAt = now + 0.25
+                s.precise = false
+                return "owned","Firestorm door opened"
+            end
             if tf.forward and dx*tf.forward.x+dz*tf.forward.z>1.2 then bot.move.forward=0.4 end
             return "owned","Firestorm entry door"
         end
@@ -1242,8 +1253,11 @@ function Field.Decide(bot,soldier,tf,alive,target,now,dt,owner)
         if s.item or s.pending or s.drop or s.auto then Field.Cancel(bot,now) end
         return "order"
     end
-    if bot.revive and (bot.revive.started or Round.CanRoam(feet,bot.revive.position,now)) then
-        if (not target and owner.revive()) or (target and owner.reviveUnderFire()) then
+    if target and bot.revive and owner.abortRevive then
+        owner.abortRevive("enemy nearby")
+    end
+    if not target and bot.revive and (bot.revive.started or Round.CanRoam(feet,bot.revive.position,now)) then
+        if owner.revive() then
             if s.item or s.pending or s.drop or s.auto then Field.Cancel(bot,now) end
             return "owned","Firestorm revive"
         end
@@ -1261,13 +1275,11 @@ function Field.Decide(bot,soldier,tf,alive,target,now,dt,owner)
     -- A Firestorm supply point remains a live objective until the native
     -- capture state reports completion. Hold the bot in the zone while calm
     -- and healthy, while combat and critical retreat still take precedence.
-    local commitment = s.captureStrength or 0.35
     if s.item and s.sent and s.pending and not weak and not hurt and (not s.armed or distance>35) then
         local mode,p,sprint=pickup(bot,soldier,tf,now,dt)
         if mode then return mode,p,sprint end
     end
-    if s.captureHold and (not target or distance>24-commitment*12)
-        and (not hurt or (commitment>=0.75 and s.inv.health>=0.65)) and s.inv.health>=0.3 then
+    if s.captureHold and not target and not hurt and s.inv.health>=0.3 then
         bot.move.forward,bot.move.strafe,bot.move.sprint = 0,0,false
         Steering.LookAround(bot,tf,0.18,dt)
         return "owned","Firestorm capture hold"
@@ -1278,11 +1290,44 @@ function Field.Decide(bot,soldier,tf,alive,target,now,dt,owner)
     end
     local mustSearch = Field.WantsResourceSearch(s.armed,s.inv.rounds,s.inv.health,s.inv.plate,s.inv.medicine)
     local suppliesLow = s.inv.plate==nil or s.inv.medicine==nil
+    local resourcePreferred = mustSearch and s.inv.health>=0.65 and distance>35
+
+    -- A prepared Firestorm bot finishes its weapon selection and lets the
+    -- normal combat controller fire whenever an enemy is visible. This must
+    -- precede all resource and formation decisions, otherwise a healthy bot
+    -- with a rifle keeps walking toward loot while an enemy is present.
+    if s.armed and s.inv.rounds>0 and target and not resourcePreferred then
+        local wc = soldier.weaponsComponent
+        if not wc then return "order" end
+        if wc.currentWeaponSlot~=s.inv.wanted then
+            if not s.pending and now>=(s.switchAt or 0) then
+                bot.action.selectWeapon = s.inv.wanted+1
+                s.switchAt=now+0.5
+            end
+            return "order"
+        end
+        if now<(s.breakUntil or 0) then return "order" end
+        if distance>55 and canGo(bot,feet,target.position,now) then
+            s.hunt = target.position
+            return "navigate",target.position,true
+        end
+        return nil
+    end
+
+    -- A clear 50 m Firestorm search result is a movement hint while the
+    -- ordinary noticing delay is running. It prevents resource navigation
+    -- from completely masking an enemy that is already in a firing lane.
+    local searchEnemy = c.firestormSearchTarget
+    local searchPoint = searchEnemy and searchEnemy.position or nil
+    if s.armed and s.inv.rounds>0 and not target and searchPoint and not hurt and not resourcePreferred
+        and flat(feet,searchPoint)<=55 and Round.CanRoam(feet,searchPoint,now)
+        and canGo(bot,feet,searchPoint,now) then
+        s.hunt = searchPoint
+        return "navigate",searchPoint,true
+    end
+
     local anchor = formation(bot,alive,feet,now)
     if anchor and not s.item and not s.drop then preferLoose(bot,feet,now) end
-    if anchor and not s.item and not s.drop and (not s.armed or distance>25) then
-        return "navigate",anchor,true
-    end
     if mustSearch then
         local mode,p,sprint = pickup(bot,soldier,tf,now,dt)
         if mode then return mode,p,sprint end
@@ -1293,23 +1338,21 @@ function Field.Decide(bot,soldier,tf,alive,target,now,dt,owner)
         if mode then return mode,p,sprint end
         return "order"
     end
-    if s.armed and target then
-        local wc = soldier.weaponsComponent
-        if not wc then return "order" end
-        if wc.currentWeaponSlot~=s.inv.wanted then
-            -- An action held at 1 cannot produce another rising edge.
-            if not s.pending and now>=(s.switchAt or 0) then
-                bot.action.selectWeapon = s.inv.wanted+1
-                s.switchAt=now+0.5
-            end
-            return "order"
-        end
-        -- Do not leave a working path for an indefinite aim/cover hold.
-        if now<(s.breakUntil or 0) then return "order" end
-        if distance>55 and canGo(bot,feet,target.position,now) then
-            return "navigate",target.position,true
-        end
-        return nil -- normal calibrated aiming, firing and gadget decisions
+
+    -- Formation follows resource acquisition. A healthy unarmed or
+    -- under-equipped bot must keep searching instead of being pulled back to
+    -- a squad anchor every tick.
+    if anchor and not s.item and not s.drop and (not s.armed or distance>25) then
+        return "navigate",anchor,true
+    end
+    -- A human squad order is a useful strategic goal once immediate supply
+    -- needs have been met. It is stored by SquadLead for every mode, while
+    -- this branch is reached only by Dakar bots.
+    local ordered = SquadLead.OrderedPosition and SquadLead.OrderedPosition(bot)
+    if ordered and not target and not hurt and flat(feet,ordered)>5
+        and Round.CanRoam(feet,ordered,now) and canGo(bot,feet,ordered,now) then
+        s.hunt = nil
+        return "navigate",ordered,true
     end
     if bot.order.kind=="objective" or bot.order.kind=="roam" then
         local mode,p,sprint = pickup(bot,soldier,tf,now,dt)
@@ -1324,6 +1367,9 @@ function Field.Decide(bot,soldier,tf,alive,target,now,dt,owner)
     end
     -- Combat checks throws and anti-vehicle targets before using s.hunt.
     if s.hunt and not Round.CanRoam(feet,s.hunt,now) then s.hunt = nil end
+    if s.hunt and flat(feet,s.hunt)>7 then
+        return "navigate",s.hunt,true
+    end
     return nil
 end
 

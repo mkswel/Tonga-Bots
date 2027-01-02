@@ -43,6 +43,9 @@ local function activeOrder(teamId, squadId)
         orders[orderKey] = nil
         return nil, nil
     end
+    if not entry.point then
+        return nil, nil
+    end
     local live = Points.Get(entry.point.key)
     if not live or not Points.IsCapturable(live) or Points.IsBase(live) then
         orders[orderKey] = nil
@@ -64,7 +67,10 @@ function SquadLead.OnSquadOrder(player, x, y, z)
             best, bestDistance = p, d
         end
     end
-    orders[player.teamId .. ":" .. player.squadId] = best and { point = best, issuer = player } or nil
+    -- Keep the exact world position as well as the optional flag. Firestorm
+    -- has no capturable flag order, but its squad still needs the human's
+    -- requested location as a navigation goal.
+    orders[player.teamId .. ":" .. player.squadId] = { point = best, position = at, issuer = player }
     Stats.Add(best and "squadOrders" or "squadOrdersNotFlag")
     Log.Notice(string.format("squad order: %s (team %d squad %d) -> %s", tostring(player.name), player.teamId,
         player.squadId, best and ("flag " .. best.name) or string.format("not a flag, at [%.0f, %.0f]", x, z)))
@@ -111,6 +117,27 @@ function SquadLead.OrderedFlag(bot)
     end
     local ordered = activeOrder(me.teamId, me.squadId)
     return ordered
+end
+
+-- The exact position of the last valid human squad order. This is used by
+-- Firestorm, where the marker may be a crate, a building or open terrain
+-- instead of a Conquest flag. Other modes continue using OrderedFlag.
+function SquadLead.OrderedPosition(bot)
+    local me = bot and bot.player
+    if not me or me.squadId == 0 then
+        return nil
+    end
+    local entry = orders[me.teamId .. ":" .. me.squadId]
+    if not entry or not entry.position then
+        return nil
+    end
+    local issuer = entry.issuer
+    if not issuer or not issuer.isValid or issuer.onlineId == 0
+        or issuer.teamId ~= me.teamId or issuer.squadId ~= me.squadId or not issuer.isSquadLeader then
+        orders[me.teamId .. ":" .. me.squadId] = nil
+        return nil
+    end
+    return entry.position
 end
 
 -- True when the bot is locked to a valid active human squad order or following a living human leader at a flag.

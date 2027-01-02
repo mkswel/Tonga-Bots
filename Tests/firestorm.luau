@@ -36,6 +36,7 @@ local testWindows = {Across=function()
 end}
 local testSteering = {Face=noop,LookAround=noop}
 local testWater = {IsDeep=no,Depth=function() return 0 end}
+local testSquadLead = {}
 local testPerception = {HealthFraction=function(health,maximum) return maximum>0 and health/maximum or 0 end,
     EyeHeight=function(pose) return pose==2 and 0.3 or pose==1 and 1.0 or 1.6 end}
 env.require = function(name)
@@ -45,6 +46,7 @@ env.require = function(name)
     if name=="Movement/Windows" then return testWindows end
     if name=="Movement/Steering" then return testSteering end
     if name=="Movement/Water" then return testWater end
+    if name=="Objectives/SquadLead" then return testSquadLead end
     if name=="Combat/Perception" then return testPerception end
     if name=="../Clock" then return {now=0} end
     if name=="../Log" then return {Info=noop,Limited=noop} end
@@ -85,6 +87,16 @@ do
     index.Reset()
     assert(field.Decide(seeker,{}, {trans=feet},{},nil,1,0.1,{})=="order",
         "healthy unarmed bots should leave movement for the Firestorm resource route")
+    local armed = {dakar={armed=true,inv={health=1.0,rounds=60,firearms=1,wanted=0,plate=1,medicine=2},cool={},fieldAt=0,armorAt=10,healAt=10},
+        combat={attackerTimer=0,lastSeenTimer=0},order={kind="objective"},player={id=102,teamId=1},action={}}
+    local gun = {weaponsComponent={currentWeaponSlot=0}}
+    local enemy = {id=9,position=vector.create(20,0,0)}
+    assert(field.Decide(armed,gun,{trans=feet},{},enemy,1,0.1,{})==nil,
+        "an equipped bot must hand a visible enemy to the combat controller before resource search")
+    armed.combat.firestormSearchTarget = enemy
+    local how,point = field.Decide(armed,gun,{trans=feet},{},nil,1,0.1,{})
+    assert(how=="navigate" and point==enemy.position,
+        "a clear Firestorm search result should produce a bounded pursuit goal")
     print("PASS centered 3D pickup aim, low healthy escape odds, critical-health retreat and resource priority")
 end
 

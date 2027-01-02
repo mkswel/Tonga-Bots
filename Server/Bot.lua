@@ -439,6 +439,14 @@ function Bot:Update(deltaTime, soldier, alive, hangar)
             end
             return false
         end,
+        -- Firestorm releases an active revive as soon as a visible enemy is
+        -- reported. Combat.Update then owns the same tick and can engage.
+        abortRevive = function(reason)
+            if not self.revive then
+                return false
+            end
+            return Revive.Interrupt(self, reason)
+        end,
         -- Rush: the hold at the button / the defuse run with an enemy in view; the armed own objective with none.
         commit = function()
             return objectiveOrder and Objectives.Commit(self, transform, deltaTime, alive)

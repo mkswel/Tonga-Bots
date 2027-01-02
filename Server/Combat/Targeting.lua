@@ -95,6 +95,11 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
     local plantMode = GameMode.HasPlantObjectives()
     local airborne = GameMode.IsAirborne()
     local candidates = {}
+    -- Firestorm keeps a separate short-range search result. It is deliberately
+    -- low-frequency and still requires a clear line of sight, so it can guide
+    -- a prepared bot toward an enemy without turning every scan into a full
+    -- all-direction combat lock.
+    combat.firestormSearchTarget = nil
     local profile = Behavior.For(me.team)
     local engageRange = ENGAGE_RANGE * profile.rangeScale
     local attackerRange = ATTACKER_RANGE * (1 + 0.35 * profile.range)
@@ -130,7 +135,11 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         if soldier.firing and horizontalTo < (towardObjective and HEARING_RANGE or 30) * hearing and horizontalTo < heardDistance then
             heard, heardDistance = soldier, horizontalTo
         end
-        if not inCone and horizontalTo > peripheralRange and not isAttacker and not isCurrent then
+        -- Dakar has no front line. Within 50 m an unobstructed enemy may be
+        -- discovered from any horizontal direction. The normal modes retain
+        -- their view-cone rule and therefore do not gain extra sight checks.
+        if not inCone and horizontalTo > peripheralRange and not isAttacker and not isCurrent
+            and not (dakar and horizontalTo <= 50.0) then
             continue
         end
         -- Score in metres: distance, plus turn needed (up to +30 m behind), minus bonuses for the attacker, the current
@@ -189,6 +198,12 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             Stats.Add("attackerThroughCover")
         end
         best = candidate
+        if dakar and candidate.distance <= 50.0 then
+            -- This is a movement hint until the ordinary noticing delay has
+            -- elapsed. A blocked candidate never becomes a Firestorm hint.
+            combat.firestormSearchTarget = soldier
+            Stats.Add("firestormSearchSight")
+        end
         break
     end
 

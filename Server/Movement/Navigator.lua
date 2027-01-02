@@ -1013,6 +1013,12 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     end
     local feet = transform.trans
     local field = bot.dakar
+    local firestorm = field and field.state == "Alive"
+    -- Firestorm combat targets are refreshed at a low rate. Reusing a nearby
+    -- squad corridor for those snapshots avoids a new NavMesh request every
+    -- time an enemy moves a few metres, while ordinary modes retain their
+    -- moving-goal behaviour.
+    local reuseMovingPath = firestorm and field.hunt ~= nil
     if field and field.state == "Alive" and field.windowRoute and field.item then
         goal = field.item.at
     end
@@ -1145,7 +1151,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     if nav.request == 0 and not throttled and (goalMoved or nav.stuck or emptyRetry) then
         -- Try reusing a fresh same-objective squad corridor before issuing a redundant NavMesh search.
         local reusedPath, reusedIdx = nil, nil
-        if not moving and not nav.stuck and goalDistance > 10 then
+        if (not moving or reuseMovingPath) and not nav.stuck and goalDistance > 10 then
             reusedPath, reusedIdx = LocalNav.TryReuseSquadPath(bot, feet, goal)
         end
         if reusedPath then
@@ -1155,13 +1161,13 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
             nav.requestFrom = feet
             nav.goal = goal
             nav.goalBefore = goal
-            nav.requestCooldown = 1.5
+            nav.requestCooldown = firestorm and 2.0 or 1.5
             nav.waitTimer = 0
             nav.failed = 0
             nav.stuck = false
         else
             Stats.Add(nav.stuck and "repathStuck" or goalMoved and "repathGoalMoved" or "repathRetry")
-            nav.requestCooldown = 1.5
+            nav.requestCooldown = firestorm and 2.0 or 1.5
             -- Slightly off the navmesh: search from the nearest navmesh point at the bot's level (from the bot's own spot
             -- the search fails, and it would walk straight at the goal).
             local from = feet

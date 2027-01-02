@@ -91,6 +91,20 @@ local function drop(bot, why, ignore)
     bot.revive = nil
 end
 
+-- Stop a pending or active revive and release the native/direct interaction.
+-- Firestorm calls this when an enemy becomes visible. The assignment is
+-- intentionally left eligible for a later retry after the fight.
+function Revive.Interrupt(bot, reason)
+    if not bot or not bot.revive then
+        return false
+    end
+    local r = bot.revive
+    incoming[r.id] = nil
+    drop(bot, reason or "interrupted", false)
+    Stats.Add("reviveInterrupts")
+    return true
+end
+
 -- Why a walk to a downed teammate stalled (fighting, path failed, not moving, detour ...), for the log and stats.
 local function stallReason(bot, r, feet, distance)
     local nav, steer = bot.nav, bot.steer

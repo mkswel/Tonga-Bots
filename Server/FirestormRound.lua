@@ -72,7 +72,7 @@ function Round.Reset(bots, notice, over)
     stats = { shore=0, assignments=0, visits=0, detours=0, boarded=0, refused=0, attempts=0, exits=0, jumps=0, drops=0, dropRetries=0, dropFailures=0, landed=0,
         safe=0, blocked=0, sea=0, invalidArea=0, nativeExits=0, waterLandings=0, airResources=0, airLosses=0, missing=0, airRays=0, failedPath=0, offMesh=0, outside=0, wet=0,
         chutes=0, eliminated=0, snaps=0, misses=0, reads=0, stalled=0, localGround=0,
-        glideRays=0, wetGlides=0, corrections=0 }
+        glideRays=0, wetGlides=0, corrections=0, safetyChutes=0 }
     if notice then transition(over and "RoundOver" or "Loading") end
 end
 
@@ -527,7 +527,10 @@ function Round.Observe(bot, soldier, body, now, spawner, manDown)
         s.state, s.missing = "Downed", nil
     else
         s.missing = s.missing or now
-        if now - s.missing >= (s.departed and 15 or (s.inAir and 3 or 1)) then
+        -- A native weapon/soldier publication can disappear for a few frames
+        -- while the airborne replacement is being created. Keep that gap
+        -- bounded but long enough for the next replicated soldier snapshot.
+        if now - s.missing >= (s.departed and 15 or (s.inAir and 8 or 1)) then
             if s.inAir then stats.airLosses += 1 end
             if not body then stats.missing += 1 end
             s.state, s.goal, s.rotating = "Eliminated", nil, false
@@ -713,10 +716,16 @@ function Round.Air(bot, tf, now, dt, steering, flags, water)
         end
         -- Count from observed seat departure, including automatic exits.
         -- Do not toggle a canopy the game has already opened.
-        if s.state == "FreeFall" and speed < -7 and elapsed >= s.chuteDelay and elapsed<=18 and not s.pressed then
+        local estimatedGround = s.floor or (s.landing and s.landing.y)
+        local lowAltitude = estimatedGround and feet.y - estimatedGround <= 55 or feet.y <= 55
+        local emergency = elapsed >= 8 and lowAltitude
+        if s.state == "FreeFall" and speed < -7 and (elapsed >= s.chuteDelay or emergency) and elapsed<=18 and not s.pressed then
             stats.presses = (stats.presses or 0) + 1
             stats.minDelay = math.min(stats.minDelay or elapsed, elapsed)
             stats.maxDelay = math.max(stats.maxDelay or elapsed, elapsed)
+            if emergency and elapsed < s.chuteDelay then
+                stats.safetyChutes = (stats.safetyChutes or 0) + 1
+            end
             s.pressed, s.pressUntil = now, now + 0.15
         elseif speed < -10 and elapsed<=18 and s.pressed and s.state == "FreeFall" and not s.retried and now - s.pressed >= 0.85 then
             s.retried, s.pressUntil = true, now + 0.15
