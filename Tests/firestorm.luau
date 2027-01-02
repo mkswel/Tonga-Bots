@@ -27,7 +27,7 @@ local function runtimeInteractionEntity(entity)
 end
 env.InteractionEntity=runtimeInteractionEntity
 local index = setfenv(assert(loadstring(resources,"FirestormResources")),env)()
-local round, field
+local round, field, firestorm
 local testDoors = {}
 local windowCandidate
 local testWindows = {Across=function()
@@ -54,8 +54,34 @@ env.require = function(name)
     error("unexpected Firestorm test dependency "..name)
 end
 round = setfenv(assert(loadstring(source,"FirestormRound")),env)()
+firestorm = setfenv(assert(loadstring(firestormSource,"Firestorm")),env)()
 testDoors = setfenv(assert(loadstring(doorsSource,"FirestormDoors")),env)()
 field = setfenv(assert(loadstring(fieldSource,"FirestormField")),env)()
+
+do
+    env.Game.GetGameMode = function() return "DakarSquad0" end
+    players = {}
+    firestorm.Reset()
+    firestorm.SetWarmup(true)
+    assert(not firestorm.CanDeploy(0,5,false),
+        "normal Firestorm warmup must still wait for a live human soldier")
+    assert(not firestorm.CanDeploy(0,5,true),
+        "Bot hangar anchor keeps the same startup delay")
+    assert(firestorm.CanDeploy(1.5,5,true),
+        "an existing Bot roster must be able to start hangar deployment when pre-round is disabled")
+    firestorm.Reset()
+    firestorm.SetWarmup(true)
+    assert(not firestorm.CanDeploy(0,0,true),
+        "an empty Bot roster must not create a hangar anchor")
+    players = {{onlineId=42,soldier={isAlive=true}}}
+    assert(not firestorm.CanDeploy(0,0,false),
+        "a human anchor keeps the startup delay")
+    assert(firestorm.CanDeploy(1.5,0,false),
+        "a live human soldier remains a valid hangar anchor")
+    firestorm.SetWarmup(false)
+    assert(firestorm.CanDeploy(0,0,false),"outside warmup deployment is unrestricted")
+    print("PASS Firestorm hangar uses a policy-gated Bot anchor without changing the human auto-fill gate")
+end
 
 do
     local feet = vector.create(0,0,0)

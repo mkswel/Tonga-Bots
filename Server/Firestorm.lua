@@ -123,7 +123,12 @@ function Firestorm.Warmup()
     return warm
 end
 
-function Firestorm.CanDeploy(now)
+-- In a room with DisablePreRound, the native runtime can accept a Bot-only
+-- warmup roster. Give that already-created roster its own hangar anchor so
+-- deployment does not still depend on a real player having a live soldier.
+-- The caller controls this flag from the room policy. Automatic Bot creation
+-- keeps its separate human gate in BotManager.
+function Firestorm.CanDeploy(now, botCount, allowBotAnchor)
     if not warm then return true end
     if not readyAt then
         for _, p in ipairs(PlayerManager:GetPlayers()) do
@@ -132,6 +137,10 @@ function Firestorm.CanDeploy(now)
                 window = now
                 break
             end
+        end
+        if not readyAt and allowBotAnchor and (botCount or 0) > 0 then
+            readyAt = now + 1.5
+            window = now
         end
     end
     return readyAt ~= nil and now >= readyAt and now >= nextSpawn

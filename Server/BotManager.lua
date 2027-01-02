@@ -1302,7 +1302,7 @@ function BotManager.OnEngineUpdate(deltaTime)
     end
     if formal then Round.Measure("snapshot", beforeSnapshot) end
     local beforeBots = formal and os.clock()
-    local canSpawn = not dakar or (hangar and Firestorm.CanDeploy(Clock.now))
+    local canSpawn = not dakar or (hangar and Firestorm.CanDeploy(Clock.now, #bots, firestormPreRoundEnabled))
     if hangar and not canSpawn then BotSpawner.PrepareDakarKit(bots,Clock.now) end
     for _, bot in ipairs(bots) do
         if formal and (not bot.dakar or bot.dakar.state == "Eliminated") then continue end

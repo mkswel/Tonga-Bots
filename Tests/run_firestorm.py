@@ -8,6 +8,7 @@ root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as temp:
     test = Path(temp) / "firestorm.luau"
     module = (root / "Server/FirestormRound.lua").read_text(encoding="utf-8-sig")
+    firestorm = (root / "Server/Firestorm.lua").read_text(encoding="utf-8-sig")
     field = (root / "Server/FirestormField.lua").read_text(encoding="utf-8-sig")
     doors = (root / "Server/Movement/Doors.lua").read_text(encoding="utf-8-sig")
     steering = (root / "Server/Movement/Steering.lua").read_text(encoding="utf-8-sig")
@@ -16,6 +17,7 @@ with tempfile.TemporaryDirectory() as temp:
     test.write_text(
         "local resources = [====[" + resources + "]====]\n"
         + "local source = [====[" + module + "]====]\n"
+        + "local firestormSource = [====[" + firestorm + "]====]\n"
         + "local fieldSource = [====[" + field + "]====]\n"
         + "local doorsSource = [====[" + doors + "]====]\n"
         + "local steeringSource = [====[" + steering + "]====]\n"
