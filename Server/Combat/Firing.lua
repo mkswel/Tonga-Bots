@@ -121,15 +121,18 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
     if combat.engagedId ~= target.id then
         combat.engagedId = target.id
         -- Cover preference combines the user's slider with the selected combat temperament.
-        local temperamentCover = combat.temperament == "suppressor" and 1.25 or combat.temperament == "rusher" and 0.75 or 1.0
-        local baseCover = combat.temperament == "suppressor" and 0.75 or combat.temperament == "rusher" and 0.45 or 0.6
-        local coverChance = math.clamp(baseCover + 0.38 * profile.cover * temperamentCover, 0, 0.99)
-        combat.engageCover = not bot.cover.active and distance > 20 and distance < 70 and math.random() < coverChance
+        local temperamentCover = combat.temperament == "suppressor" and 1.35 or combat.temperament == "rusher" and 0.90 or 1.10
+        local baseCover = combat.temperament == "suppressor" and 0.86 or combat.temperament == "rusher" and 0.58 or 0.72
+        local coverChance = math.clamp(baseCover + 0.42 * profile.cover * temperamentCover, 0, 0.995)
+        combat.engageCover = not bot.cover.active and distance > 14 and distance < 90 and math.random() < coverChance
+        combat.defensiveChoiceMade = false
+        combat.defensiveRetreat = distance > 24 and distance < 90 and math.random() < (0.42 + 0.28 * profile.cover)
         -- BF1-style reaction includes turn direction and confirmation strength.
         -- BFV has no engine suppression state, so the shared model stays on
         -- distance, geometry and confidence.
         combat.reactionTimer = Aiming.ReactionDelay(distance, combat.targetFacingMe, profile,
             combat.pace, combat.targetConfidence)
+        combat.defensiveReactionTimer = combat.reactionTimer + 0.9 + math.random() * 0.9
         combat.settleTime = 0
         combat.burstShotsLeft = 0
         combat.burstShotIndex = 0

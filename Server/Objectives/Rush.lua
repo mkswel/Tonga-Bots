@@ -554,7 +554,8 @@ function Rush.Update(bot, transform, deltaTime, alive)
             following, joinPoint = Routes.Follow(bot, transform, stand, deltaTime, sprint)
         end
         if not following then
-            Navigator.NavigateTo(bot, transform, joinPoint or stand, deltaTime, sprint)
+            Navigator.NavigateTo(bot, transform, joinPoint or stand, deltaTime, sprint, false,
+                not joinPoint and not toArmOrDefuse and not isArmed(target))
         end
         return true
     end

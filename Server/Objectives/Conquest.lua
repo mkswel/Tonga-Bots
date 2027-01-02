@@ -894,7 +894,7 @@ local function defenseScore(spot, threat, indoors)
     end
     local cover = rayHits(spot + vector.create(0, 0.8, 0), spot + vector.create(tx * 2.5, 0.8, tz * 2.5))
     local viewBlocked = rayHits(spot + vector.create(0, 1.5, 0), spot + vector.create(tx * 6, 1.5, tz * 6))
-    local score = (cover and -4 or 0) + (viewBlocked and 6 or 0) - 5 -- (-5: the overhead term counts less)
+    local score = (cover and -4 or 0) + (viewBlocked and 6 or 0)
     if windowSpot then
         cover = true
         score -= 8 -- a window toward the attackers: the best place in a house
@@ -913,8 +913,8 @@ local function isBotIndoors(flag, feet)
     return flag.indoorsCached
 end
 
--- A new spot on the flag within 70% of the radius, best of 4 (defending 6): prefers the open, away from other bots'
--- picks; defenders also score cover and view.
+-- Compare four patrol spots (six when defending), balancing shelter,
+-- crowding, the view and the ability to fire from cover.
 local function pickPatrolSpot(bot, flag, p, feet, inside, defensive)
     flag.patrolTimer = defensive and 6 + math.random() * 6 or 4 + math.random() * 4
     local radius = Points.Radius(p)
@@ -923,6 +923,10 @@ local function pickPatrolSpot(bot, flag, p, feet, inside, defensive)
     -- Only treat elevation differences as "another floor" when under a ceiling/bridge OR when the vertical jump is
     -- steep (> 19 deg); never block bots from climbing open outdoor beaches/hills inside large sloped capture zones!
     local botIndoors = inside and isBotIndoors(flag, feet)
+    -- Roll once for the patrol, not once per sample. A blocked view, a bad
+    -- path or nearby teammates can still outweigh the shelter bonus.
+    local indoorBias = (defensive and 0.72 or 0.56) + 0.18 * Behavior.For(bot.player.teamId).cover
+    local preferIndoors = math.random() < indoorBias
     for _ = 1, defensive and 6 or 4 do
         local angle = math.random() * TWO_PI
         local fraction = 0.7 * math.sqrt(math.random())
@@ -948,7 +952,7 @@ local function pickPatrolSpot(bot, flag, p, feet, inside, defensive)
             end
             if usable then
                 local indoors = rayHits(spot + vector.create(0, 2, 0), spot + vector.create(0, 12, 0))
-                local score = indoors and 10 or 0
+                local score = indoors and (preferIndoors and -3 or 2) or 0
                 -- On the bad-goal list: practically excluded.
                 if BadGoals.Near(spot) then
                     score += 25
@@ -1113,7 +1117,7 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
             end
             bot.objective.activity = "support outside " .. p.name
             if flat(flag.supportSpot, feet) > 2.5 then
-                Navigator.NavigateTo(bot, transform, flag.supportSpot, deltaTime, centreDistance > radius * 1.4)
+                Navigator.NavigateTo(bot, transform, flag.supportSpot, deltaTime, centreDistance > radius * 1.4, false, true)
                 return
             end
             -- There: watch the approach (the threat side), else the flag, with alert micro-patrol footwork.
@@ -1239,7 +1243,7 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         else
             flag.holdTimer = 0
             bot.objective.activity = "flanking to " .. p.name
-            Navigator.NavigateTo(bot, transform, flag.flankPoint, deltaTime, true)
+            Navigator.NavigateTo(bot, transform, flag.flankPoint, deltaTime, true, false, true)
             return
         end
     end
@@ -1247,7 +1251,7 @@ function Conquest.Move(bot, transform, p, deltaTime, tick)
         flag.holdTimer = 0
         bot.objective.activity = string.format("%s %s (%.0f m)", Points.Secured(p, team) and "to defend" or "to capture", p.name, centreDistance)
         -- Sprint on the way in; walk while moving round inside the zone.
-        Navigator.NavigateTo(bot, transform, goal, deltaTime, centreDistance > radius)
+        Navigator.NavigateTo(bot, transform, goal, deltaTime, centreDistance > radius, false, not inWater and not inside)
         return
     end
 

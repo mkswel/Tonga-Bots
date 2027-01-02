@@ -3,6 +3,7 @@
 -- Also door exits, unreachable-goal tracking (BadGoals) and window shortcuts. Each leg is driven by Steering.
 
 local Clock = require('../Clock')
+local Behavior = require('../Behavior')
 local Log = require('../Log')
 local Stats = require('../Stats')
 local Steering = require('Steering')
@@ -11,6 +12,7 @@ local Doors = require('Doors')
 local Windows = require('Windows')
 local BadGoals = require('BadGoals')
 local LocalNav = require('LocalNav')
+local Defensive = require('Defensive')
 local Mcoms = require('../Objectives/Mcoms')
 local Config = require('../../Shared/Config')
 local Routes = require('Routes')
@@ -554,6 +556,56 @@ local function doorIgnoreSet(nav)
     return doorIgnoreScratch
 end
 
+-- A shelter is a short detour. Never let its path or an outstanding request
+-- overwrite a changed order, sector retreat, combat pursuit or door escape.
+function Navigator.IndoorGoal(bot, nav, feet, goal, allowIndoor)
+    local water = bot.steer.water
+    local eligible = allowIndoor and bot.player and not bot.passive and not nav.doorExit and not nav.doorExitWanted
+        and not nav.areaBypass and not nav.route and not nav.stuck and not water.swimming and not water.crossing
+        and Defensive.Clear(bot.combat)
+    local entry = nav.indoorEntry
+    if entry then
+        local reached = flatDistance(feet, entry.point) < 0.95 and math.abs(feet.y - entry.point.y) < 1.5
+        local expired = Clock.now >= entry.untilAt or nav.failed > entry.failed or nav.stuck
+        if eligible and not reached and not expired and vector.magnitude(goal - entry.goal) <= 8 then
+            return entry.point
+        end
+        if entry.id and (expired or reached) then
+            nav.usedDoors = nav.usedDoors or {}
+            nav.usedDoors[entry.id] = { untilTime = Clock.now + DOOR_USED_COOLDOWN, goal = goal }
+        end
+        if nav.request ~= 0 then
+            NavMesh:CancelPath(nav.request)
+        end
+        nav.indoorEntry, nav.nextIndoorCheck = nil, Clock.now + 5
+        nav.request, nav.requestFrom, nav.goal, nav.goalBefore = 0, nil, nil, nil
+        nav.path, nav.index, nav.requestCooldown, nav.retryTimer = {}, 1, 0, 0
+        if reached then
+            Stats.Add("indoorEntryReached")
+        end
+        return goal
+    end
+    if not eligible or nav.request ~= 0 or Clock.now < (nav.nextIndoorCheck or 0) then
+        return goal
+    end
+    nav.nextIndoorCheck = Clock.now + 2.0 + math.random()
+    local team = bot.player.teamId
+    local chance = Defensive.IndoorChance(Behavior.For(team), bot.combat, flatDistance(feet, goal))
+    if chance <= 0 or math.random() >= chance or Game:IsOutsideCombatArea(feet, team) then
+        return goal
+    end
+    local candidate = Doors.FindEntry(feet, goal, 28.0, doorIgnoreSet(nav))
+    if not candidate or Water.IsDeep(candidate.point) or BadGoals.Near(candidate.point)
+        or Game:IsOutsideCombatArea(candidate.point, team) then
+        return goal
+    end
+    candidate.goal, candidate.untilAt, candidate.failed = goal, Clock.now + 12, nav.failed
+    nav.indoorEntry = candidate
+    nav.goal, nav.requestCooldown, nav.retryTimer = nil, 0, 0
+    Stats.Add("indoorEntryCommits")
+    return candidate.point
+end
+
 -- Per-bot navigation state.
 local function newState()
     return {
@@ -572,6 +624,7 @@ local function newState()
         laneIndex = 0,
         lanePath = nil,
         laneTarget = nil,
+        indoorEntry = nil, -- { point, goal, id, untilAt }: temporary room/bunker entrance commitment
         doorExit = nil, -- active approach and crossing of a door selected by Doors.FindExit
         doorExitCheck = 0.0, -- next off-navmesh check while there is no path
         doorExitWanted = false, -- long-stuck just now (Steering): look for a door within 6 m, with a path too
@@ -580,6 +633,7 @@ local function newState()
 end
 
 local function clearLevelState(nav)
+    nav.indoorEntry, nav.nextIndoorCheck = nil, 0
     nav.doorExit = nil
     nav.doorExitCheck = 0.0
     nav.failedDoors = nil
@@ -976,15 +1030,19 @@ end
 
 -- Moves the bot toward `goal` (a vector) for this tick. `transform` is the soldier's worldTransform. `moving`: the goal
 -- is something that moves (an enemy, a vehicle, an ammo source) - unreachable, it isn't put on the bad-goal list.
-function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, moving)
+-- Only non-urgent infantry orders opt in to sheltered detours.
+function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, moving, allowIndoor)
     local nav = bot.nav
     if nav.levelGen ~= levelGen then
         clearLevelState(nav)
     end
     local feet = transform.trans
     local callerGoal = goal
-    -- A goal in or by the game's water, or one bots couldn't reach, onto ground toward the bot (Water.DryGoal).
+    -- Keep the actual objective for door cooldowns and water recovery.
     goal = Water.DryGoal(bot, feet, goal)
+    if allowIndoor or nav.indoorEntry then
+        goal = Navigator.IndoorGoal(bot, nav, feet, goal, allowIndoor and not moving)
+    end
     local team = bot.player and bot.player.teamId
     local realGoal = goal
     nav.retryTimer -= deltaTime
@@ -1110,7 +1168,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
     if nav.request == 0 and not throttled and (goalMoved or nav.stuck or emptyRetry) then
         -- Try reusing a fresh same-objective squad corridor before issuing a redundant NavMesh search.
         local reusedPath, reusedIdx = nil, nil
-        if not moving and not nav.stuck and goalDistance > 10 then
+        if not moving and not nav.indoorEntry and not nav.stuck and goalDistance > 10 then
             reusedPath, reusedIdx = LocalNav.TryReuseSquadPath(bot, feet, goal)
         end
         if reusedPath then
@@ -1138,7 +1196,7 @@ function Navigator.NavigateTo(bot, transform, goal, deltaTime, allowSprint, movi
             nav.request = NavMesh:RequestPath(from, goal, math.random(1, 1073741823))
             nav.requestFrom = from
             nav.goal = goal
-            nav.requestMoving = moving == true
+            nav.requestMoving = moving == true or nav.indoorEntry ~= nil
             nav.stuck = false
             -- A goal that only shifted keeps the old path until the new one comes; one somewhere else drops it.
             if goalMoved and (not nav.goalBefore or flatDistance(goal, nav.goalBefore) > 20) then
@@ -1360,7 +1418,7 @@ end
 -- outside Firestorm it may walk a recorded route toward the goal (Routes.RandomFollow).
 do
     local navigate = Navigator.NavigateTo
-    Navigator.NavigateTo = function(bot, transform, goal, deltaTime, allowSprint, moving)
+    Navigator.NavigateTo = function(bot, transform, goal, deltaTime, allowSprint, moving, allowIndoor)
         local start = Perf.Start()
         local following, joinPoint = Routes.RandomFollow(bot, transform, goal, deltaTime,
             allowSprint == nil and true or allowSprint)
@@ -1368,7 +1426,7 @@ do
             Perf.Stop("navigator", start)
             return nil
         end
-        local a, b, c = navigate(bot, transform, joinPoint or goal, deltaTime, allowSprint, moving)
+        local a, b, c = navigate(bot, transform, joinPoint or goal, deltaTime, allowSprint, moving, allowIndoor and not joinPoint)
         Perf.Stop("navigator", start)
         return a, b, c
     end

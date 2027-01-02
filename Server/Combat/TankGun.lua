@@ -10,6 +10,7 @@ local Stats = require('../Stats')
 local Vehicles = require('../Vehicles')
 local Perception = require('Perception')
 local ArmourHits = require('ArmourHits')
+local WeaponArcs = require('WeaponArcs')
 
 local TankGun = {}
 
@@ -69,9 +70,6 @@ function TankGun.OnSoldierHit(giver)
     end
 end
 
-local mountLimitsCache = {}
-local aaGunCache = {}
-local heavyAAGunCache = {}
 local cannonEmplacementCache = {}
 local stationaryTypeCache = {}
 local emplacementForward = {} -- stationary emplacement uniqueId -> initial fixed base forward vector
@@ -79,12 +77,10 @@ local emplacementForward = {} -- stationary emplacement uniqueId -> initial fixe
 function TankGun.Reset()
     shots = {}
     recentDamage = {}
-    mountLimitsCache = {}
-    aaGunCache = {}
-    heavyAAGunCache = {}
     cannonEmplacementCache = {}
     stationaryTypeCache = {}
     emplacementForward = {}
+    WeaponArcs.Reset()
 end
 
 local SOLDIER_RANGE, ARMOUR_RANGE = 150.0, 250.0  -- targeting, and the main gun's fire
@@ -193,7 +189,6 @@ local AA_BURST_MIN = 0.90             -- s minimum AA burst length
 local AA_BURST_VAR = 0.80             -- s random extra AA burst length (0.9-1.7 s)
 local AA_PAUSE_MIN = 1.30             -- s minimum cooling pause between AA bursts
 local AA_PAUSE_VAR = 0.90             -- s random extra cooling pause (1.3-2.2 s)
-local AA_PITCH_MARGIN = 0.03          -- rad elevation arc tolerance
 local AA_GUN_REREAD = 5.0             -- s interval to retry reading AA ballistics if low tier
 local AA_GROUND_DEFEND_RANGE = 150.0  -- m max range to prioritize a recent ground attacker over aircraft
 local AA_HULL_STOP_RANGE = 250.0      -- m max aircraft range at which an AA tank halts its hull to fire
@@ -223,62 +218,25 @@ local function wrapPi(angle)
     return angle - math.pi
 end
 
--- Physical traverse and elevation limits (radians, hull-relative) for known restricted stationary/towable emplacements
--- so SetVehicleAim does not twist a tripod MG or AT shield past its mount stops. Unmatched emplacements default to
--- full 360 deg yaw. Cached per vehicle type name to avoid per-tick string scans.
-local function mountLimits(typeName)
-    local key = typeName or ""
-    local cached = mountLimitsCache[key]
-    if cached then
-        return cached[1], cached[2], cached[3]
-    end
-    local lower = key:lower()
-    local maxYaw, minPitch, maxPitch = math.pi, -0.32, 0.85
-    if lower:find("_aa_", 1, true) or lower:find("bofors", 1, true) or lower:find("flak", 1, true)
-        or lower:find("type10", 1, true) or lower:find("coastal", 1, true)
-        or lower:find("valentineaa", 1, true) or lower:find("wirbelwind", 1, true) or lower:find("ostwind", 1, true) then
-        maxYaw, minPitch, maxPitch = math.pi, -0.18, 1.25 -- 360 deg yaw, -10..+72 deg pitch
-    elseif lower:find("pak40", 1, true) or lower:find("6pounder", 1, true) then
-        maxYaw, minPitch, maxPitch = 0.35, -0.18, 0.28 -- +-20 deg yaw (inside shield stop), -10..+16 deg pitch
-    elseif lower:find("_mg_", 1, true) or lower:find("mg34", 1, true) or lower:find("vickers", 1, true)
-        or lower:find("browning", 1, true) or lower:find("type93", 1, true) or lower:find("hmg", 1, true) then
-        maxYaw, minPitch, maxPitch = 0.90, -0.32, 0.45 -- +-52 deg yaw, -18..+26 deg pitch (tripod/bunker HMG & MG)
-    end
-    mountLimitsCache[key] = { maxYaw, minPitch, maxPitch }
-    return maxYaw, minPitch, maxPitch
+-- One final clamp protects every vehicle-aim path, including wobble/recoil additions and
+-- the values produced by the native GetVehicleAimAt fallback.
+local function sendVehicleAim(bot, g, yaw, pitch, maxYaw, minPitch, maxPitch)
+    local legalYaw, legalPitch = WeaponArcs.Clamp(yaw, pitch, maxYaw, minPitch, maxPitch)
+    g.yaw, g.pitch = legalYaw, legalPitch
+    g.sentYaw = WeaponArcs.EngineYaw(legalYaw, maxYaw)
+    g.sentPitch = legalPitch
+    bot.input:SetVehicleAim(g.sentYaw, g.sentPitch)
 end
 
 local function isAAGun(typeName)
-    if not typeName or typeName == "" or typeName == "?" then
-        return false
-    end
-    local cached = aaGunCache[typeName]
-    if cached ~= nil then
-        return cached
-    end
-    local l = typeName:lower()
-    local res = l:find("_aa_", 1, true) ~= nil or l:find("bofors", 1, true) ~= nil or l:find("flak", 1, true) ~= nil
-        or l:find("type10", 1, true) ~= nil or l:find("wirbelwind", 1, true) ~= nil
-        or l:find("ostwind", 1, true) ~= nil or l:find("valentineaa", 1, true) ~= nil
-    aaGunCache[typeName] = res
-    return res
+    local kind = WeaponArcs.Kind(typeName)
+    return kind == "AA" or kind == "heavyAA"
 end
 
 TankGun.IsAAGun = isAAGun
 
--- Heavy single-shot dual-purpose AA/coastal cannons (Type 10 120mm): no autocannon overheat pause, uses shell main-gun vs ground.
 local function isHeavyAAGun(typeName)
-    if not typeName or typeName == "" or typeName == "?" then
-        return false
-    end
-    local cached = heavyAAGunCache[typeName]
-    if cached ~= nil then
-        return cached
-    end
-    local l = typeName:lower()
-    local res = l:find("type10", 1, true) ~= nil or l:find("coastal", 1, true) ~= nil
-    heavyAAGunCache[typeName] = res
-    return res
+    return WeaponArcs.Kind(typeName) == "heavyAA"
 end
 
 -- Heavy cannon emplacements (stationary/towable AT cannons and dual-purpose Type 10) that use TankGun's main-gun shell path.
@@ -291,10 +249,9 @@ local function isCannonEmplacement(typeName)
     if cached ~= nil then
         return cached
     end
-    local l = typeName:lower()
-    local res = isHeavyAAGun(typeName)
-        or l:find("pak40", 1, true) ~= nil or l:find("6pounder", 1, true) ~= nil
-        or (l:find("/veh_towable_", 1, true) ~= nil and not isAAGun(typeName))
+    local kind = WeaponArcs.Kind(typeName)
+    local res = kind == "heavyAA" or kind == "AT"
+        or (kind == "unknown" and typeName:lower():find("/veh_towable_", 1, true) ~= nil)
     cannonEmplacementCache[typeName] = res
     return res
 end
@@ -385,7 +342,7 @@ local function withinMountArc(v, me, targetPos, maxYaw, minPitch, maxPitch)
     local ey = (targetPos.y + 1.0) - (me.y + EYE_HEIGHT)
     local vt = v.entity and v.entity.isValid and v.entity.transform or nil
     local relPitch = hullRelativePitch(ex, ey, ez, eh, relYaw, fwd, vt)
-    return relPitch >= minPitch - 0.05 and relPitch <= maxPitch + 0.05
+    return WeaponArcs.IsLegal(relYaw, relPitch, maxYaw, minPitch, maxPitch)
 end
 
 local function flat(a, b)
@@ -557,10 +514,7 @@ end
 -- This think's target: { id, position (a soldier's feet / a vehicle's origin), vehicle, name, d } or nil.
 local function pickTarget(bot, v, g, alive, me, mainGun, fixedMount)
     local team = bot.player.teamId
-    local maxYaw, minPitch, maxPitch = math.pi, -1.2, 1.2
-    if fixedMount then
-        maxYaw, minPitch, maxPitch = mountLimits(v.type)
-    end
+    local maxYaw, minPitch, maxPitch = WeaponArcs.Limits(v.type, fixedMount)
     local maxSoldierRange = mainGun and SOLDIER_RANGE or (fixedMount and STATIONARY_MG_RANGE or GUNNER_FIRE_RANGE)
     local candidates = {}
     for _, entry in ipairs(alive) do
@@ -825,9 +779,8 @@ local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw
         rawRel = wrapPi(math.atan2(ex, ez) - math.atan2(forward.x, forward.z))
         rawPitch = hullRelativePitch(ex, ey, ez, eh, rawRel, forward, baseT)
     end
-    local inArc = (mMaxYaw >= math.pi - 0.01 or math.abs(rawRel) <= mMaxYaw + 0.02)
-        and rawPitch >= mMinPitch - AA_PITCH_MARGIN and rawPitch <= mMaxPitch + AA_PITCH_MARGIN
-    local targetRel, targetPitch = math.clamp(rawRel, -mMaxYaw, mMaxYaw), math.clamp(rawPitch, mMinPitch, mMaxPitch)
+    local inArc = WeaponArcs.IsLegal(rawRel, rawPitch, mMaxYaw, mMinPitch, mMaxPitch)
+    local targetRel, targetPitch = WeaponArcs.Clamp(rawRel, rawPitch, mMaxYaw, mMinPitch, mMaxPitch)
 
     -- Distance-progressive wobble: wide flak bracketing at 350-450 m, tighter tracking as the plane closes in.
     g.airWobbleTimer = (g.airWobbleTimer or 0.0) - deltaTime
@@ -844,8 +797,7 @@ local function updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, mMaxYaw
     local wantPitch = math.clamp(targetPitch + g.airWobblePitch, mMinPitch, mMaxPitch)
     g.yaw = wrapPi((g.yaw or wantYaw) + math.clamp(wrapPi(wantYaw - (g.yaw or wantYaw)), -AA_YAW_RATE * deltaTime, AA_YAW_RATE * deltaTime))
     g.pitch = (g.pitch or wantPitch) + math.clamp(wantPitch - (g.pitch or wantPitch), -AA_PITCH_RATE * deltaTime, AA_PITCH_RATE * deltaTime)
-    g.sentYaw, g.sentPitch = g.yaw < 0 and g.yaw + TWO_PI or g.yaw, g.pitch
-    bot.input:SetVehicleAim(g.sentYaw, g.sentPitch)
+    sendVehicleAim(bot, g, g.yaw, g.pitch, mMaxYaw, mMinPitch, mMaxPitch)
 
     g.airReaction = (g.airReaction or 0.0) - deltaTime
     g.airLineTimer = (g.airLineTimer or 0.0) - deltaTime
@@ -962,10 +914,9 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
         end
     end
     -- A new pick every PICK_INTERVAL; between picks the last target, at its live position (gone: none until the next).
-    local mMaxYaw, mMinPitch, mMaxPitch = math.pi, -1.2, 1.2
+    local mMaxYaw, mMinPitch, mMaxPitch = WeaponArcs.Limits(v.type, fixedMount)
     if fixedMount then
         fixedBaseForward(v)
-        mMaxYaw, mMinPitch, mMaxPitch = mountLimits(v.type)
     end
     if (mainGun or fixedMount) and isAAGun(v.type) then
         if hasGroundAttacker(v, g, alive, me, mainGun, fixedMount, mMaxYaw, mMinPitch, mMaxPitch) then
@@ -976,7 +927,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
                 Stats.Add("aaGroundDefends")
             end
         else
-            local aaMaxYaw, aaMinPitch, aaMaxPitch = mountLimits(v.type)
+            local aaMaxYaw, aaMinPitch, aaMaxPitch = WeaponArcs.Limits(v.type, true)
             local airHandled, airStop, airTarget = updateAntiAir(bot, v, g, deltaTime, me, seat, fixedMount, aaMaxYaw, aaMinPitch, aaMaxPitch, holdFire)
             if airHandled then
                 g.target = airTarget
@@ -1070,14 +1021,8 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
         local hullYaw = math.atan2(forward.x, forward.z)
         local rawRel = wrapPi(math.atan2(ex, ez) - hullYaw)
         local rawPitch = hullRelativePitch(ex, ey, ez, eh, rawRel, forward, baseT)
-        local inArc = true
-        local targetRel = rawRel
-        local targetPitch = math.clamp(rawPitch, -1.2, 1.2)
-        if fixedMount then
-            inArc = math.abs(rawRel) <= mMaxYaw + 0.02 and rawPitch >= mMinPitch - 0.03 and rawPitch <= mMaxPitch + 0.03
-            targetRel = math.clamp(rawRel, -mMaxYaw, mMaxYaw)
-            targetPitch = math.clamp(rawPitch, mMinPitch, mMaxPitch)
-        end
+        local inArc = WeaponArcs.IsLegal(rawRel, rawPitch, mMaxYaw, mMinPitch, mMaxPitch)
+        local targetRel, targetPitch = WeaponArcs.Clamp(rawRel, rawPitch, mMaxYaw, mMinPitch, mMaxPitch)
         -- Aim wobble and recoil climb: the aim drifts toward a random offset that grows with range and during a burst,
         -- so rounds spread around the target instead of all on one point.
         g.wobbleTimer = (g.wobbleTimer or 0.0) - deltaTime
@@ -1095,26 +1040,15 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
         local wAlpha = math.min(1.0, deltaTime * GUNNER_WOBBLE_SMOOTH)
         g.wobbleYaw = (g.wobbleYaw or 0.0) + ((g.wobbleGoalYaw or 0.0) - (g.wobbleYaw or 0.0)) * wAlpha
         g.wobblePitch = (g.wobblePitch or 0.0) + ((g.wobbleGoalPitch or 0.0) - (g.wobblePitch or 0.0)) * wAlpha
-        local aimedRel = targetRel + g.wobbleYaw
-        local aimedPitch = math.clamp(targetPitch + g.wobblePitch, -1.2, 1.2)
-        if fixedMount then
-            aimedRel = math.clamp(aimedRel, -mMaxYaw, mMaxYaw)
-            aimedPitch = math.clamp(aimedPitch, mMinPitch, mMaxPitch)
-        end
+        local aimedRel, aimedPitch = WeaponArcs.Clamp(targetRel + g.wobbleYaw, targetPitch + g.wobblePitch,
+            mMaxYaw, mMinPitch, mMaxPitch)
         -- The sent aim turns toward the wanted aim at the mount's traverse rate, not in one step.
         local wantYaw = -aimedRel
         local yRate = fixedMount and STATIONARY_YAW_RATE or GUNNER_YAW_RATE
         local pRate = fixedMount and STATIONARY_PITCH_RATE or GUNNER_PITCH_RATE
         g.yaw = wrapPi((g.yaw or wantYaw) + math.clamp(wrapPi(wantYaw - (g.yaw or wantYaw)), -yRate * deltaTime, yRate * deltaTime))
-        local restrictedArc = fixedMount and mMaxYaw < math.pi - 0.01
-        if restrictedArc then
-            g.yaw = math.clamp(g.yaw, -mMaxYaw, mMaxYaw)
-        end
         g.pitch = (g.pitch or aimedPitch) + math.clamp(aimedPitch - (g.pitch or aimedPitch), -pRate * deltaTime, pRate * deltaTime)
-        -- Restricted tripod/shield mounts take signed hull-relative yaw so negative angles stay inside the physical stops.
-        g.sentYaw = restrictedArc and g.yaw or (g.yaw < 0 and g.yaw + TWO_PI or g.yaw)
-        g.sentPitch = g.pitch
-        bot.input:SetVehicleAim(g.sentYaw, g.sentPitch)
+        sendVehicleAim(bot, g, g.yaw, g.pitch, mMaxYaw, mMinPitch, mMaxPitch)
         -- A new target: a reaction time (base, random, distance, and the swing from the last aim) and the burst restarts.
         if target.id ~= g.engagedId then
             g.engagedId = target.id
@@ -1251,6 +1185,10 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
 
     -- Where the aim has to be: the target's bearing and the shell's drop, relative to the hull. No target: back to the
     -- hull's front, as a human driving along.
+    -- Keep the same limits for target eligibility, tracking and the last write, including idle return to centre.
+    local effMaxYaw = fixed and FIXED_TRAVERSE or mMaxYaw
+    local effMinPitch = fixedMount and mMinPitch or MIN_PITCH
+    local effMaxPitch = fixedMount and mMaxPitch or MAX_PITCH
     local wantYaw, wantPitch, reachable = 0.0, 0.0, false
     local horizontal = 0.0
     if target then
@@ -1305,34 +1243,16 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
             wantPitch = hullRelativePitch(ltx, lty, ltz, leadHoriz, relYaw, hullForward, hullT)
         end
         -- (0.03 rad past the limit still counts: the gun at its stop is that close.)
-        local effMinPitch = fixedMount and mMinPitch or MIN_PITCH
-        local effMaxPitch = fixedMount and mMaxPitch or MAX_PITCH
-        local effMaxYaw = fixed and FIXED_TRAVERSE or (fixedMount and mMaxYaw or math.pi)
-        local pitchOk = wantPitch >= effMinPitch - 0.03 and wantPitch <= effMaxPitch + 0.03
-        g.pitchBlocked = not pitchOk
-        reachable = (effMaxYaw >= math.pi - 0.01 or math.abs(wantYaw) <= effMaxYaw + 0.03) and pitchOk
+        g.pitchBlocked = not wantPitch or wantPitch < effMinPitch or wantPitch > effMaxPitch
+        reachable = WeaponArcs.IsLegal(wantYaw, wantPitch, effMaxYaw, effMinPitch, effMaxPitch)
     else
         g.pitchBlocked = false
     end
-    local clampMinPitch = fixedMount and mMinPitch or MIN_PITCH
-    local clampMaxPitch = fixedMount and mMaxPitch or MAX_PITCH
-    if fixed then
-        wantYaw = math.clamp(wantYaw, -FIXED_TRAVERSE, FIXED_TRAVERSE)
-    elseif fixedMount and mMaxYaw < math.pi - 0.01 then
-        wantYaw = math.clamp(wantYaw, -mMaxYaw, mMaxYaw)
-    end
-    wantPitch = math.clamp(wantPitch, clampMinPitch, clampMaxPitch)
-    -- Toward it at a turret's rate, from the last sent aim (the hull's front on entering).
+    wantYaw, wantPitch = WeaponArcs.Clamp(wantYaw, wantPitch, effMaxYaw, effMinPitch, effMaxPitch)
     g.yaw = wrapPi(g.yaw + math.clamp(wrapPi(wantYaw - g.yaw), -YAW_RATE * deltaTime, YAW_RATE * deltaTime))
-    local restrictedArc = fixedMount and mMaxYaw < math.pi - 0.01
-    if restrictedArc then
-        g.yaw = math.clamp(g.yaw, -mMaxYaw, mMaxYaw)
-    end
     g.pitch += math.clamp(wantPitch - g.pitch, -PITCH_RATE * deltaTime, PITCH_RATE * deltaTime)
     if aimGun then
-        g.sentYaw = restrictedArc and g.yaw or (g.yaw < 0 and g.yaw + TWO_PI or g.yaw)
-        g.sentPitch = g.pitch
-        bot.input:SetVehicleAim(g.sentYaw, g.sentPitch)
+        sendVehicleAim(bot, g, g.yaw, g.pitch, effMaxYaw, effMinPitch, effMaxPitch)
     end
     local onAim = target ~= nil and aimGun and reachable and math.abs(wrapPi(wantYaw - g.yaw)) < ON_AIM
         and math.abs(wantPitch - g.pitch) < ON_AIM
@@ -1422,7 +1342,7 @@ function TankGun.Update(bot, v, alive, deltaTime, gunner, fixedMount, holdFire)
     if g.logTimer <= 0 then
         g.logTimer = 1.0
         Log.Limited("tank aim", string.format("%s main gun: target %s at %.0f m, wanted %.3f / %.3f%s, sent %.3f / %.3f, on it %.2f s, no shot %.1f s",
-            bot.name, target.name, target.d, wantYaw, wantPitch, reachable and "" or " (beyond the gun's pitch limits)", g.yaw, g.pitch,
+            bot.name, target.name, target.d, wantYaw, wantPitch, reachable and "" or " (outside the gun's arc)", g.yaw, g.pitch,
             g.onAim, g.fightBlocked))
     end
     return stop, turn, target

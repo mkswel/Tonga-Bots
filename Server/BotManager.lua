@@ -99,6 +99,7 @@ local SUMMARY_ORDER = { "bots", "alive", "botsMadeRoom", "botsRefilled", "spawns
     "proneHolds", "crouches", "crouchNoCover", "strafes", "fireChecks", "fireTeammate", "fireOtherSoldier", "fireMaterial",
     "firePenetrable", "sightSeeThrough", "weaponDataMissing", "pitchTrimLearns", "pitchTrimSkips", "pitchTrimAtCap", "gunPitchErrorMrad", "recoilBurstCuts",
     "coverSearches", "coverEngageSearches", "coverFound", "coverCorners", "coverReached", "coverTimeouts", "coverDucks",
+    "coverDashes", "slideInputTicks", "indoorEntryCommits", "indoorEntryReached",
     "coverPeeks", "coverTicks", "coverRejectOffMesh", "coverRejectNoCover", "coverRejectNoPeek", "coverRejectNotStraight",
     -- Movement.
     "movingTicks", "pathsReady", "pathsPartial", "pathsFailed", "pathsStale", "pathWaitTicks",

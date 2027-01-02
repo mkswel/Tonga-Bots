@@ -192,6 +192,9 @@ local function newState()
         proneHold = 0.0,          -- > 0: stay prone while fighting
         crouchHold = 0.0,         -- > 0: stay crouched while fighting
         crouchRest = 0.0,         -- > 0: stay standing (a crouch just ended) - no stance bobbing
+        defensiveReactionTimer = 0.0, -- short one-shot window after acquiring a visible enemy
+        defensiveChoiceMade = false,
+        defensiveRetreat = false, -- prefer a farther reachable cover spot and sprint toward it
         movedLastTick = false,    -- walked / strafed last tick (aim error)
         suppressFireTime = 0.0,   -- seconds of suppressive fire at a just-lost target's spot
         temperament = temperament, -- per life (rollTemperament)
@@ -245,6 +248,7 @@ function Combat.Reset(bot)
     combat.aimDriftPhase = math.random() * (2 * math.pi)
     combat.zoomActive, combat.zoomHeld, combat.suppressFireTime = false, 0.0, 0.0
     combat.proneHold, combat.crouchHold, combat.crouchRest = 0.0, 0.0, 0.0
+    combat.defensiveReactionTimer, combat.defensiveChoiceMade, combat.defensiveRetreat = 0.0, false, false
     combat.movedLastTick = false
     combat.temperament, combat.pace = rollTemperament()
     combat.strafeSide, combat.strafeSideTimer = (math.random() < 0.5) and -1 or 1, 0.0
@@ -313,8 +317,8 @@ local function endDash(combat)
     end
 end
 
--- Stance while fighting: prone past 45 m (unless pushing an unsecured flag) or under heavy suppression (3-6 s);
--- crouch at 15-45 m only behind waist-high cover (4-8 s, then 6-10 s standing), via the pose setter, never the button.
+-- Give a new encounter one defensive choice after the reaction delay. Normal
+-- mid-fight crouches still require a waist-high obstruction.
 -- Hold position; strafe taps only between bursts (moving widens the gun's spread). The temperament sets how often a
 -- bot crouches and strafes, and strafe taps keep to one side for a few seconds (cutting an angle) unless a wall is there.
 local function updateStance(bot, combat, me, aim, deltaTime, attackingFlag)
@@ -322,11 +326,20 @@ local function updateStance(bot, combat, me, aim, deltaTime, attackingFlag)
     local move = bot.move
     local range = aim.distance
     local temperament = combat.temperament or "skirmisher"
-    if combat.proneHold <= 0 and combat.reactionTimer <= 0 then
+    local waitingForCover = combat.engageCover and bot.cover.cooldown <= 0 and range > 12 and range < 90
+    local defensiveReaction = combat.defensiveReactionTimer > 0 and not combat.defensiveChoiceMade
+        and combat.reactionTimer <= 0 and not bot.cover.active and not combat.closingIn and not waitingForCover
+    if defensiveReaction then
+        combat.defensiveChoiceMade = true
+    end
+    if combat.proneHold <= 0 and combat.reactionTimer <= 0 and not bot.cover.active and not waitingForCover then
         local openProne = not attackingFlag and range > 45 - 10 * cover and math.random() < (0.12 + 0.09 * cover) * deltaTime
         local suppressedProne = combat.suppression > FLAG_PRONE_SUPPRESSION_MIN - 0.20 * cover and math.random() < 0.6 * deltaTime
+        if defensiveReaction then
+            openProne = not attackingFlag and range > 34 and math.random() < 0.48 + 0.12 * cover
+        end
         if openProne or suppressedProne then
-            combat.proneHold = 3 + math.random() * 3
+            combat.proneHold = defensiveReaction and (3.5 + math.random() * 2.5) or (3 + math.random() * 3)
             Stats.Add("proneHolds")
             Log.Limited("prone", string.format("%s going prone for %.1f s at %.1f m (suppression %.2f)", bot.name, combat.proneHold, range, combat.suppression))
         end
@@ -340,18 +353,19 @@ local function updateStance(bot, combat, me, aim, deltaTime, attackingFlag)
     local prone = combat.proneHold > 0
     if not prone and combat.crouchHold <= 0 and combat.crouchRest <= 0 and combat.reactionTimer <= 0 then
         local coverAhead = false
-        if range > 15 and range < 45 and math.random() < (0.15 * (CROUCH_CHANCE_SCALE[temperament] or 1.0) + 0.12 * cover) * deltaTime then
+        local defensiveCrouch = defensiveReaction and not attackingFlag and range > 8 and math.random() < 0.76 + 0.12 * cover
+        if (defensiveCrouch or (range > 15 and range < 45 and math.random() < (0.15 * (CROUCH_CHANCE_SCALE[temperament] or 1.0) + 0.12 * cover) * deltaTime)) then
             local waist = me.feet + vector.create(0, 0.8, 0)
             local out = waist + vector.create(aim.dx / aim.horizontal * 2.5, 0, aim.dz / aim.horizontal * 2.5)
-            coverAhead = RaycastManager:Raycast(waist, out, OBSTACLE_FLAGS, 0.98) ~= nil
+            coverAhead = defensiveCrouch or RaycastManager:Raycast(waist, out, OBSTACLE_FLAGS, 0.98) ~= nil
             if not coverAhead then
                 Stats.Add("crouchNoCover")
             end
         end
         if coverAhead then
-            combat.crouchHold = 4 + math.random() * 4
+            combat.crouchHold = defensiveReaction and (4.0 + math.random() * 3.0) or (4 + math.random() * 4)
             Stats.Add("crouches")
-            Log.Limited("crouch", string.format("%s crouching behind cover for %.1f s at %.1f m", bot.name, combat.crouchHold, range))
+            Log.Limited("crouch", string.format("%s crouching for %.1f s at %.1f m", bot.name, combat.crouchHold, range))
         end
     end
     -- Out of the gun's effective range: stand up - the next tick paths in.
@@ -585,15 +599,17 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
         -- A margin each way (2 m, 0.05 suppression), so the flag push doesn't flip on and off at the thresholds and
         -- cancel / re-request its path every tick.
         local wasFlagPush = combat.flagPush
-        combat.flagPush = flagGoal ~= nil and not bot.cover.active
+        local seekCover = not armed and combat.engageCover and bot.cover.cooldown <= 0 and not move.prone
+            and aim.distance > 12 and aim.distance < 90
+        combat.flagPush = flagGoal ~= nil and not bot.cover.active and not seekCover
             and aim.distance > FLAG_ATTACK_PUSH_MIN_ENEMY * profile.pushScale + (wasFlagPush and -2.0 or 0.0)
             and combat.suppression < FLAG_PRONE_SUPPRESSION_MIN - 0.12 * profile.cover + 0.10 * profile.attack + (wasFlagPush and 0.05 or -0.05)
         local rushTargetKey = attackTarget and attackTarget.key or nil
         local sameRushTarget = combat.rushPush and combat.rushPushTarget ~= nil
             and combat.rushPushTarget == target.id and combat.rushPushObjective == rushTargetKey
         local rushMinRange = Rush.ATTACKER_PUSH_MIN_RANGE * profile.pushScale - (sameRushTarget and RUSH_ATTACK_PUSH_HYSTERESIS or 0.0)
-        combat.rushPush = attackTarget ~= nil and aim.distance > rushMinRange
-            and (not bot.cover.active or Rush.IsAggressiveAttacker(bot))
+        combat.rushPush = not seekCover and attackTarget ~= nil and aim.distance > rushMinRange
+            and (not bot.cover.active or (bot.cover.stay > 0 and Rush.IsAggressiveAttacker(bot)))
         combat.rushPushTarget = combat.rushPush and target.id or nil
         combat.rushPushObjective = combat.rushPush and rushTargetKey or nil
         -- Between bursts at long range, not under fire: a short sprint toward the objective (Objective momentum). The
@@ -656,7 +672,7 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
         -- the others only at 40% health or less).
         local health = Perception.HealthFraction(soldier.health, soldier.maxHealth)
         local noNewCover = armed ~= nil or (pushing and ((attackTarget ~= nil and Rush.IsAggressiveAttacker(bot)) or health > 0.4))
-        Cover.Update(bot, combat, me.transform, target, aim, health, live ~= nil and live.reloading, noNewCover, deltaTime)
+        Cover.Update(bot, combat, me.transform, target, aim, health, live ~= nil and live.reloading, noNewCover, deltaTime, prevYaw)
     end
     combat.movedLastTick = math.abs(move.forward) > 0.1 or math.abs(move.strafe) > 0.1
     return "hold"
@@ -747,6 +763,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     combat.attackerTimer -= deltaTime
     combat.lastSeenTimer -= deltaTime
     combat.proneHold -= deltaTime
+    combat.defensiveReactionTimer = math.max(0.0, (combat.defensiveReactionTimer or 0.0) - deltaTime)
     Targeting.TakeHits(bot, combat, alive, me)
     local target = Targeting.Update(bot, combat, deltaTime, alive, me, objective)
     -- A new watch (Targeting just set lastSeenTimer up: an enemy lost, or gunfire heard): its cap is decided below.
@@ -878,7 +895,7 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
             Stats.Add("coverReached")
             cover.stay = deltaTime
         elseif cover.timer > 0 then
-            Rush.PushTo(bot, transform, cover.spot, deltaTime)
+            Cover.MoveTo(bot, combat, transform, deltaTime)
             return "hold"
         else
             Rush.StopPushing(bot)

@@ -7,6 +7,8 @@ full round with only a few friends, or alone.
 
 - Play the objectives: capture flags, arm and defend MCOMs, push through sectors.
 - Fight with real weapons, throw grenades, and fire rockets at tanks.
+- Seek nearby cover, sprint toward more distant cover, and try a slide after a sustained sprint.
+- Use sheltered entrances on the way to objectives, including open approaches to bunkers.
 - Revive teammates, give out ammo and health, and build fortifications.
 - Drive tanks and transports, ride along as gunners, and fly planes.
 - Land on the beaches of Wake Island and Iwo Jima by boat, or swim ashore.

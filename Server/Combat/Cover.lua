@@ -1,4 +1,4 @@
--- Cover in a fight: hurt, pinned down or starting a fight at 12-70 m, a bot moves to a nearby spot with something in
+-- Cover in a fight: hurt, pinned down or starting a fight at 12-90 m, a bot moves to a nearby spot with something in
 -- front of it and peeks over it (waist-high) or side-steps round it (a corner), ducking to reload or when pressed.
 -- Done when pushed 2 m off it or after 15 s.
 
@@ -24,29 +24,28 @@ local function hits(from, to)
     return RaycastManager:RaycastHits(FLAGS, from, to, PROBE_REACH) ~= false
 end
 
--- Enemy-relative candidate rings spanning 2.0-7.8 m (RING_NEAR when the waist scan hit walls, RING_OPEN on open
--- ground). Candidates are sorted nearest-first and capped at MAX_RAY_EVALS (14) on-mesh cover checks when the waist
--- scan hit walls, #RING_OPEN (9) on open ground: 12 waist rays plus up to 28 two-ray cover checks (40 base ray segments;
--- up to ~96 in the worst case when corner-peek probes run).
+-- Enemy-relative samples out to 12 m. Keep the search budget bounded even
+-- when more distant candidates are promoted for a defensive dash.
 local RING_NEAR = {
     { r = 2.0, a = 0.00 }, { r = 2.0, a = 1.25 }, { r = 2.0, a = -1.25 }, { r = 2.0, a = 2.60 },
     { r = 3.6, a = 0.45 }, { r = 3.6, a = -0.45 }, { r = 3.6, a = 1.85 }, { r = 3.6, a = -1.85 },
     { r = 5.6, a = 1.25 }, { r = 5.6, a = -1.25 }, { r = 5.6, a = 2.45 }, { r = 5.6, a = -2.45 },
     { r = 7.6, a = 1.55 }, { r = 7.6, a = -1.55 }, { r = 7.6, a = 2.75 }, { r = 7.6, a = -2.75 },
+    { r = 9.8, a = 1.05 }, { r = 9.8, a = -1.05 }, { r = 11.8, a = 1.65 }, { r = 11.8, a = -1.65 },
 }
 local RING_OPEN = {
     { r = 2.2, a = 0.00 }, { r = 2.2, a = 1.45 }, { r = 2.2, a = -1.45 },
     { r = 4.2, a = 1.35 }, { r = 4.2, a = -1.35 }, { r = 4.2, a = 2.85 },
     { r = 6.2, a = 1.75 }, { r = 7.8, a = 2.35 }, { r = 7.8, a = -2.35 },
+    { r = 10.2, a = 1.20 }, { r = 10.2, a = -1.20 }, { r = 12.0, a = 2.15 }, { r = 12.0, a = -2.15 },
 }
 local MAX_RAY_EVALS = 14 -- max on-mesh cover raycast checks (off-mesh snaps do not count toward this cap)
 local MAX_SNAPS = 22 -- max NavMesh snaps per search with walls (#RING_OPEN + 4 on open ground)
 local DEDUP_DIST_SQ = 1.10 * 1.10
 
--- Candidates: 0.7 m behind what waist-high rays in 12 enemy-aligned directions hit within 8 m, interleaved nearest-first
--- with a balanced 4-radius enemy-relative ring, spatially deduplicated and capped at MAX_RAY_EVALS on-mesh checks.
+-- Combine wall samples with rings, deduplicate and cap on-mesh checks.
 -- Returns spot, sideX, sideZ (unit side-step round a corner; 0, 0 for waist-high cover), or nil.
-local function find(feet, enemyChest)
+local function find(feet, enemyChest, preferFar)
     local x, y, z = feet.x, feet.y, feet.z
     local ex, ez = enemyChest.x - x, enemyChest.z - z
     local el = math.max(math.sqrt(ex * ex + ez * ez), 1e-3)
@@ -68,7 +67,6 @@ local function find(feet, enemyChest)
         end
     end
 
-    -- Add balanced enemy-oriented rings spanning all 4 radii (2.0..7.8 m).
     local ring = wallHits > 0 and RING_NEAR or RING_OPEN
     for ri = 1, #ring do
         local o = ring[ri]
@@ -76,7 +74,12 @@ local function find(feet, enemyChest)
         local r2 = (o.r + 0.01) * (o.r + 0.01)
         candidates[#candidates + 1] = { x = x + math.cos(ang) * o.r, z = z + math.sin(ang) * o.r, d = r2 }
     end
-    table.sort(candidates, function(a, b) return a.d < b.d end)
+    -- Front-load the 8-12 m ring before spending the ray budget on nearby
+    -- walls. Keep near candidates for fallback if all long routes are exposed.
+    for _, candidate in ipairs(candidates) do
+        candidate.score = preferFar and math.abs(candidate.d - 100.0) or candidate.d
+    end
+    table.sort(candidates, function(a, b) return a.score < b.score end)
 
     local rayLimit = wallHits > 0 and MAX_RAY_EVALS or #RING_OPEN
     local snapLimit = wallHits > 0 and MAX_SNAPS or (#RING_OPEN + 4)
@@ -91,7 +94,7 @@ local function find(feet, enemyChest)
         local cdx, cdz = c.x - x, c.z - z
         local cl = math.sqrt(cdx * cdx + cdz * cdz)
         -- Not far toward the enemy (a sandbag 3 m in front is fine), nor where the bot already stands.
-        if cl >= 0.5 and cl <= 8.5 and not ((cdx / cl) * (ex / el) + (cdz / cl) * (ez / el) > 0.5 and cl > 4.0) then
+        if cl >= 0.5 and cl <= 12.1 and not ((cdx / cl) * (ex / el) + (cdz / cl) * (ez / el) > 0.5 and cl > 4.0) then
             local dup = false
             for ti = 1, #tested do
                 local tx, tz = tested[ti][1] - c.x, tested[ti][2] - c.z
@@ -174,12 +177,42 @@ end
 
 function Cover.NewState()
     return { active = false, cooldown = 0.0, spot = nil, sideX = 0.0, sideZ = 0.0, timer = 0.0, stay = 0.0, duck = 0.0, peek = 0.0,
-        forFight = false }
+        forFight = false, dash = false }
+end
+
+-- Search already required a straight route. Face the spot to make actual
+-- forward sprint possible even when the cover is behind or beside the bot.
+function Cover.MoveTo(bot, combat, transform, deltaTime, previousYaw)
+    local c, move = bot.cover, bot.move
+    local dx, dz = c.spot.x - transform.trans.x, c.spot.z - transform.trans.z
+    local remaining = math.sqrt(dx * dx + dz * dz)
+    if not c.dash then
+        return Rush.PushTo(bot, transform, c.spot, deltaTime)
+    end
+    if remaining <= 1.3 then
+        return stepToward(bot, transform, c.spot)
+    end
+    if not stepToward(bot, transform, c.spot) then
+        c.dash = false
+        return Rush.PushTo(bot, transform, c.spot, deltaTime)
+    end
+    if previousYaw then
+        bot.steer.viewYaw = previousYaw
+    end
+    Steering.Face(bot, transform, dx, dz, deltaTime)
+    bot.action.fire, bot.action.zoom = false, false
+    combat.zoomActive, combat.zoomHeld, combat.settleTime = false, 0, 0
+    combat.burstShotsLeft, combat.burstShotIndex = 0, 0
+    combat.proneHold, combat.crouchHold = 0, 0
+    move.prone, bot.wantCrouch = false, false
+    move.sprint = move.forward > 0.78
+    bot.defensiveSprint = move.sprint
+    return true
 end
 
 -- Each fighting tick, after firing: overrides move and stance while it has cover. health 0..1; armed: an own Rush
 -- objective is armed within 120 m (no new cover, the bot pushes to it). Returns true while in charge.
-function Cover.Update(bot, combat, transform, target, aim, health, reloading, armed, deltaTime)
+function Cover.Update(bot, combat, transform, target, aim, health, reloading, armed, deltaTime, previousYaw)
     local c = bot.cover
     c.cooldown -= deltaTime
     local feet = transform.trans
@@ -187,7 +220,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
     local care = Behavior.For(bot.player.teamId).cover
     local pressed = health < 0.6 + 0.25 * care or combat.suppression > 0.5 - 0.25 * care
     -- Hurt, pinned down, or a new fight (combat.engageCover, set by Firing): get behind cover before trading shots.
-    if not c.active and not armed and not bot.move.prone and c.cooldown <= 0 and range > 12 and range < 70
+    if not c.active and not armed and not bot.move.prone and c.cooldown <= 0 and range > 12 and range < 90
         and (pressed or combat.engageCover) then
         c.cooldown = 4.0 - 1.5 * care
         c.forFight = not pressed
@@ -197,7 +230,8 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
             Stats.Add("coverEngageSearches")
         end
         local chest = target.position + vector.create(0, Perception.ChestHeight(target.pose), 0)
-        local spot, sideX, sideZ = find(feet, chest)
+        local preferFar = combat.defensiveRetreat == true and range > 24
+        local spot, sideX, sideZ = find(feet, chest, preferFar)
         if spot then
             Stats.Add("coverFound")
             if sideX ~= 0 or sideZ ~= 0 then
@@ -205,6 +239,11 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
             end
             c.active, c.spot, c.sideX, c.sideZ = true, spot, sideX, sideZ
             c.timer, c.stay, c.duck, c.peek = 6.0, 0.0, 0.0, 0.0
+            c.dash = preferFar and (spot.x - feet.x)^2 + (spot.z - feet.z)^2 >= 36.0
+            if c.dash then
+                Rush.StopPushing(bot)
+                Stats.Add("coverDashes")
+            end
         else
             -- Back off slightly longer on open ground with no cover within 8 m to avoid burning rays every 4 s.
             c.cooldown = 6.5 - 1.5 * care
@@ -212,7 +251,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
         Log.Limited("cover", string.format("%s %s at %.0f m from its enemy - %s", bot.name,
             health < 0.6 + 0.25 * care and string.format("hurt (%d%%)", math.floor(health * 100)) or c.forFight and "new fight" or "pinned down", range,
             spot and string.format("taking %s cover %.1f m away", (sideX ~= 0 or sideZ ~= 0) and "corner" or "waist-high",
-                math.sqrt((spot.x - feet.x) ^ 2 + (spot.z - feet.z) ^ 2)) or "no cover within 8 m"))
+                math.sqrt((spot.x - feet.x) ^ 2 + (spot.z - feet.z) ^ 2)) or "no cover within 12 m"))
     end
     if not c.active then
         return false
@@ -226,7 +265,7 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
             Rush.StopPushing(bot)
             Stats.Add("coverTimeouts")
         else
-            Rush.PushTo(bot, transform, c.spot, deltaTime)
+            Cover.MoveTo(bot, combat, transform, deltaTime, previousYaw)
         end
         bot.wantCrouch = false
         combat.proneHold = 0
@@ -239,6 +278,10 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
     end
     if c.stay <= 0 then
         Stats.Add("coverReached")
+        if (c.dash or c.forFight) and math.random() < 0.70 then
+            c.duck = 0.65 + math.random() * 0.75
+            Stats.Add("coverDucks")
+        end
         Rush.StopPushing(bot)
     end
     c.stay += deltaTime

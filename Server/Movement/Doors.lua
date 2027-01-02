@@ -320,4 +320,69 @@ function Doors.FindExit(feet, range, ignoreIds)
     return nil, wallBlocked and "nearby door blocked by wall" or "no door with navmesh past it on the far side"
 end
 
+-- A downward-facing surface a little above standing height helps distinguish
+-- entering shelter from walking out into the street through a fence gate.
+local function roofed(point)
+    local hit = RaycastManager:Raycast(point + vector.create(0, 1.55, 0),
+        point + vector.create(0, 5.5, 0), OBSTACLE_FLAGS, 0.98)
+    return hit and hit.normal.y < -0.45
+end
+
+local function entryFloor(point, feet)
+    local spot = NavMesh:Snap(point)
+    if spot and math.abs(spot.y - feet.y) <= 1.5
+        and (spot.x - point.x)^2 + (spot.z - point.z)^2 <= 1.0 and roofed(spot) then
+        return spot
+    end
+    return nil
+end
+
+-- Sample a short corridor towards the original objective. Try at most two
+-- streamed doors and two open approaches (e.g. a bunker without a door leaf).
+function Doors.FindEntry(feet, goal, range, ignoreIds)
+    local dx, dz = goal.x - feet.x, goal.z - feet.z
+    local length = math.sqrt(dx * dx + dz * dz)
+    if length < 10 or roofed(feet) then
+        return nil
+    end
+    local ux, uz = dx / length, dz / length
+    local reach = math.min(length - 3, range or 28)
+    local eye = feet + vector.create(0, 1.2, 0)
+    local seen, attempts = {}, 0
+    for distance = 3, reach, 3 do
+        local sample = feet + vector.create(ux * distance, 0, uz * distance)
+        local door = Doors.NearestInfo(sample, 4.5)
+        if door and not seen[door.id] and not (ignoreIds and ignoreIds[door.id]) then
+            seen[door.id] = true
+            local ox, oz = door.x - feet.x, door.z - feet.z
+            local along = ox * ux + oz * uz
+            local side = ox * door.fx + oz * door.fz
+            if along > 2 and along <= reach and math.abs(ox * uz - oz * ux) < 3.2 and math.abs(side) > 1
+                and (door.fx * ux + door.fz * uz) * math.sign(side) > 0.35 then
+                attempts += 1
+                local normal = vector.create(door.fx, 0, door.fz) * math.sign(side)
+                local before = door.position - normal * 0.8 + vector.create(0, 1.2, 0)
+                if RaycastManager:RaycastHits(OBSTACLE_FLAGS, eye, before, 0.98) == false then
+                    local spot = entryFloor(door.position + normal * 2.0, feet)
+                    if spot and vector.dot(spot - door.position, normal) >= 1 then
+                        return { point = spot, id = door.id }
+                    end
+                end
+                if attempts >= 2 then
+                    break
+                end
+            end
+        end
+    end
+    for _, side in ipairs({ -1, 1 }) do
+        local forward = math.min(reach, 10)
+        local spot = entryFloor(feet + vector.create(ux * forward - uz * side * 3, 0, uz * forward + ux * side * 3), feet)
+        if spot and NavMesh:CanGoStraight(feet, spot)
+            and RaycastManager:RaycastHits(OBSTACLE_FLAGS, eye, spot + vector.create(0, 1.2, 0), 0.98) == false then
+            return { point = spot }
+        end
+    end
+    return nil
+end
+
 return Doors

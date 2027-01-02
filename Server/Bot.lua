@@ -87,13 +87,14 @@ function Bot:ResetLife()
     RepairVehicles.Release(self)
     self.lifeTime = 0.0
     -- turn: a vehicle's steering (EIAYaw, Movement/Driving.lua), 0 on foot; pitch / roll: a plane's (Movement/Flying.lua).
-    self.move = { forward = 0, strafe = 0, turn = 0, pitch = 0, roll = 0, sprint = false, jump = false, prone = false, parachute = false, crouch = false }
+    self.move = { forward = 0, strafe = 0, turn = 0, pitch = 0, roll = 0, sprint = false, jump = false, prone = false, parachute = false, crouch = false, slide = false }
     -- Gun and hands this tick: fire / zoom (sights) / reload / melee / interact (use an MCOM) held, selectWeapon a
     -- one-tick press (1 primary, 2 sidearm, 0 none).
     -- toolbox: the fortification tool's key (EIAToolbox, a tap).
     self.action = { fire = false, zoom = false, reload = false, melee = false, interact = false, selectWeapon = 0,
         throwGrenade = false, gadget1 = false, gadget2 = false, medPouch = false, selfRepair = false, countermeasure = false, toolbox = false }
     self.wantCrouch = false
+    self.defensiveSprint = false
     self.poseTimer = 0.0
     self.fall = nil
     self.build = nil
@@ -237,6 +238,7 @@ function Bot:OrderGoal(transform, deltaTime)
 end
 
 local function clearCombatInputState(bot)
+    Steering.CancelSlide(bot)
     local combat = bot.combat
     if combat then
         combat.zoomActive = false
@@ -252,10 +254,11 @@ function Bot:Update(deltaTime, soldier, alive)
     self.lifeTime += deltaTime
     local move, action = self.move, self.action
     move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
-    move.sprint, move.jump, move.prone, move.parachute, move.crouch = false, false, false, false, false
+    move.sprint, move.jump, move.prone, move.parachute, move.crouch, move.slide = false, false, false, false, false, false
     action.fire, action.zoom, action.reload, action.melee, action.interact, action.selectWeapon = false, false, false, false, false, 0
     action.throwGrenade, action.gadget1, action.gadget2, action.medPouch, action.selfRepair, action.countermeasure, action.toolbox = false, false, false, false, false, false, false
     self.wantCrouch = false
+    self.defensiveSprint = false
 
     -- In the build test (BuildTest.lua sets it): the test drives the bot.
     if self.buildTest then
@@ -450,7 +453,7 @@ function Bot:Update(deltaTime, soldier, alive)
         Perf.Stop("objectiveMove", objectiveStart) -- (TEST PERF: inside "movement"; its navigation also in "navigator")
     elseif goal then
         branch = "order"
-        Navigator.NavigateTo(self, transform, goal, deltaTime, true)
+        Navigator.NavigateTo(self, transform, goal, deltaTime, true, false, self.order.kind == "roam")
         Stats.Add("movingTicks")
     else
         branch = "nothing"
@@ -489,6 +492,7 @@ function Bot:Update(deltaTime, soldier, alive)
     Combat.AfterMovement(self, soldier, deltaTime)
     Melee.ApplyInputLock(self, false)
     enforceFirestormMelee(self.action)
+    Steering.ApplySlide(self, transform.trans, deltaTime)
     self:ApplyPose(soldier, deltaTime)
     self:ApplyInput()
     Perf.Stop("inputPose", start)
@@ -625,7 +629,7 @@ function Bot:ReleaseInput()
     Melee.Clear(self, false)
     local move, action = self.move, self.action
     move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
-    move.sprint, move.jump, move.prone, move.parachute, move.crouch = false, false, false, false, false
+    move.sprint, move.jump, move.prone, move.parachute, move.crouch, move.slide = false, false, false, false, false, false
     for key, value in pairs(action) do
         if type(value) == "boolean" then
             action[key] = false
@@ -698,7 +702,7 @@ end
 
 -- Sustained crouch through the game's pose setter every 0.25 s - a held crouch button turns into prone in BFV.
 function Bot:ApplyPose(soldier, deltaTime)
-    if Melee.IsLocked(self) then
+    if self.move.slide or Melee.IsLocked(self) then
         return
     end
     self.reviveStandWindow = (self.reviveStandWindow or 0) - deltaTime
@@ -760,8 +764,8 @@ function Bot:ApplyInput()
     self:SetLevel(EntryInputActionEnum.EIAJump, jump)
     self:SetLevel(EntryInputActionEnum.EIAVault, jump)
     self:SetLevel(EntryInputActionEnum.EIAToggleParachute, (move.jump or move.parachute) and 1 or 0)
-    -- Prone is held through its button; a sustained crouch goes through ApplyPose. The crouch key (EIAClutch) is only
-    -- the landing roll's short press.
+    -- ApplyPose handles sustained crouch. EIAClutch carries only the landing roll
+    -- and the timed crouch presses during a slide attempt.
     self:SetLevel(EntryInputActionEnum.EIAProne, move.prone and 1 or 0)
     self:SetLevel(EntryInputActionEnum.EIAClutch, move.crouch and 1 or 0)
     local action = self.action

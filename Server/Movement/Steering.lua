@@ -10,6 +10,7 @@ local Doors = require('Doors')
 local Windows = require('Windows')
 local BadGoals = require('BadGoals')
 local LocalNav = require('LocalNav')
+local Defensive = require('Defensive')
 
 local Steering = {}
 
@@ -161,6 +162,10 @@ local function newState()
         turnSlowTime = 0.0,
         sprinting = false,
         sprintRunDistance = -1.0,
+        sprintTime = 0.0,
+        slideTimer = 0.0,
+        slideCooldown = 0.0,
+        slideRolled = false,
         ceilingTimer = 0.0,
         lowCeilingHold = 0.0,
         steerGoalY = nil,
@@ -1124,6 +1129,8 @@ function Steering.Reset(bot)
     state.sprintRunDistance = -1.0
     state.turnSlowTime = 0.0
     state.sprinting = false
+    Defensive.CancelSlide(state)
+    state.slideCooldown = 0.0
     state.steerGoalY = nil
     state.onStairs = false
     state.doorStuck = false
@@ -1170,6 +1177,42 @@ function Steering.Reset(bot)
     else
         state.water = Water.NewState()
     end
+end
+
+function Steering.CancelSlide(bot)
+    if bot.steer then
+        Defensive.CancelSlide(bot.steer)
+    end
+end
+
+-- Sample actual displacement as well as the final inputs. A bot pushing into
+-- a wall, turning on the spot or vaulting must start a fresh sprint.
+function Steering.ApplySlide(bot, feet, deltaTime)
+    local state, move, action = bot.steer, bot.move, bot.action
+    local last = state.sprintFeet
+    local distanceSq = last and (feet.x - last.x)^2 + (feet.z - last.z)^2 or 0
+    local running = deltaTime > 0 and distanceSq >= (deltaTime * 3.5)^2 and distanceSq <= (deltaTime * 13)^2
+    local eligible = move.sprint and move.forward > 0.5 and not bot.passive and not state.water.swimming
+        and not move.jump and not move.parachute and not move.prone and not move.crouch and not bot.wantCrouch
+        and not action.fire and not action.interact and not action.zoom and not action.melee
+        and not action.throwGrenade and not action.toolbox and not action.reload and not action.gadget1 and not action.gadget2
+        and not (bot.fall and bot.fall.time > 0) and not state.onStairs and (state.vaultHoldTimer or 0) <= 0
+    local active, press = Defensive.SlideDecision(state, deltaTime, {
+        sprinting = eligible,
+        -- A crouch press can slow the soldier. Preserve the brief release and
+        -- second press while sprint is still requested.
+        forward = running or (state.slideTimer or 0) > 0,
+        clear = Defensive.Clear(bot.combat),
+        dash = bot.defensiveSprint,
+        grounded = last ~= nil and math.abs(feet.y - last.y) <= 4.0 * deltaTime,
+    })
+    state.sprintFeet = eligible and feet or nil
+    if active then
+        move.slide = true
+        move.crouch = press
+        Stats.Add("slideInputTicks")
+    end
+    return active
 end
 
 -- Timed for TEST PERF ("steer": the probes, detours, stuck checks and vaults - also counted in "navigator" when the

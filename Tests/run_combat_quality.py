@@ -7,7 +7,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = (
     "Shared/Config", "Server/Behavior", "Server/Combat/Threat",
-    "Server/Combat/Aiming",
+    "Server/Combat/Aiming", "Server/Combat/WeaponArcs", "Server/Movement/Defensive",
+    "Server/Combat/TankGun", "Server/Combat/Cover", "Server/Movement/Doors",
+    "Server/Movement/Steering", "Server/Movement/Navigator",
 )
 
 

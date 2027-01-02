@@ -8,6 +8,7 @@ local Points = require('../Objectives/Points')
 local Perception = require('../Combat/Perception')
 local Vehicles = require('../Vehicles')
 local TankGun = require('../Combat/TankGun')
+local WeaponArcs = require('../Combat/WeaponArcs')
 local VehicleRepair = require('VehicleRepair')
 
 local Flying = {}
@@ -1089,9 +1090,10 @@ function Flying.Gunner(bot, vehicle, deltaTime)
     if not yaw then
         return
     end
-    yaw = wrapPi(yaw)
-    bot.input:SetVehicleAim(yaw < 0 and yaw + 2 * math.pi or yaw, math.clamp(pitch, -1.5, 1.5))
-    local fire = range < GUNNER_FIRE and Clock.now - g.since > g.reaction and Clock.now >= (g.pauseUntil or 0)
+    local inArc = WeaponArcs.IsLegal(yaw, pitch, math.pi, -1.5, 1.5)
+    local legalYaw, legalPitch = WeaponArcs.Clamp(yaw, pitch, math.pi, -1.5, 1.5)
+    bot.input:SetVehicleAim(WeaponArcs.EngineYaw(legalYaw, math.pi), legalPitch)
+    local fire = inArc and range < GUNNER_FIRE and Clock.now - g.since > g.reaction and Clock.now >= (g.pauseUntil or 0)
     if fire then
         g.burstStart = g.burstStart or Clock.now
         if Clock.now - g.burstStart > BURST_MAX then
