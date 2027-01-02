@@ -130,6 +130,14 @@ local function build(team)
     p.huntScale = math.clamp(1 + 0.55 * p.antitank - 0.15 * p.focus, 0.3, 1.6)
     p.flankScale = 1 - 0.25 * p.flank
     p.viewCos = p.awareness == 0 and 0.5 or math.cos(math.rad(60 + 30 * p.awareness))
+    -- BF1-style combat tuning stays derived from the existing 20-key launcher
+    -- contract. Higher awareness and reaction shorten confirmation, while
+    -- battle attraction and focus keep a threat in memory longer.
+    p.noticeScale = math.clamp(1 - 0.28 * p.awareness - 0.18 * p.reaction, 0.42, 1.35)
+    p.threatMemory = math.clamp(1 + 0.55 * p.awareness + 0.35 * p.battle - 0.30 * p.focus, 0.45, 2.25)
+    p.aimDrift = math.clamp(1.15 - 0.42 * p.aim + 0.18 * p.battle, 0.45, 1.55)
+    p.targetCommit = math.clamp(0.55 + 0.25 * p.focus + 0.15 * p.squad + 0.10 * p.battle, 0.35, 1.45)
+    p.attackBias = math.clamp(0.50 + 0.16 * p.attack + 0.10 * p.battle - 0.13 * p.defense, 0.22, 0.78)
     return p
 end
 

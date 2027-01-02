@@ -12,6 +12,7 @@ local Stats = require('../Stats')
 local Governor = require('../Governor')
 local Perception = require('Perception')
 local Aiming = require('Aiming')
+local Threat = require('Threat')
 
 local Targeting = {}
 
@@ -46,6 +47,11 @@ function Targeting.TakeHits(bot, combat, alive, me)
             end
             combat.attackerId = hit.attackerId
             combat.attackerTimer = 5.0
+            if not combat.threats then
+                combat.threats = Threat.NewState(6, 11.0)
+            end
+            Threat.Touch(combat.threats, hit.attackerId, 2.0 + math.min(hit.damage, 35.0) * 0.06,
+                attacker and attacker.position or nil, Clock.now, "damage")
             if not (combat.targetVisible and combat.targetId == hit.attackerId) and attacker then
                 combat.lastSeen = attacker.position
                 combat.lastSeenTimer = math.max(combat.lastSeenTimer, 3.0)
@@ -62,6 +68,18 @@ end
 -- The target for this tick (a snapshot entry, visible or not - combat.targetVisible says), re-checked every scan.
 -- objective: where the bot's order sends it (nil: none) - gunfire toward it is heard further.
 function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
+    if not combat.threats then
+        combat.threats = Threat.NewState(6, 11.0)
+    end
+    local profile = Behavior.For(me.team)
+    Threat.Decay(combat.threats, Clock.now)
+    if combat.smokeMemory then
+        for id, entry in pairs(combat.smokeMemory) do
+            if Clock.now - entry.at > 6.0 then
+                combat.smokeMemory[id] = nil
+            end
+        end
+    end
     -- Re-validate the current target against this tick's snapshot.
     local target = Perception.Find(alive, combat.targetId)
     if not target then
@@ -89,12 +107,12 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
     local plantMode = GameMode.HasPlantObjectives()
     local airborne = GameMode.IsAirborne()
     local candidates = {}
-    local profile = Behavior.For(me.team)
     local engageRange = ENGAGE_RANGE * profile.rangeScale
     local attackerRange = ATTACKER_RANGE * (1 + 0.35 * profile.range)
     local peripheralRange = ALWAYS_NOTICE_RANGE * (1 + 0.5 * profile.awareness)
     local hearing = (1 + 0.4 * profile.awareness) * (1 + 0.35 * profile.battle)
     local memory = (1 + 0.35 * profile.awareness) * (objective and profile.distraction or (1 + 0.4 * profile.battle))
+        * profile.threatMemory
     for _, soldier in ipairs(alive) do
         -- (Not one in a vehicle: its soldier transform can be far off the seat. Main guns use their own list - TankGun.)
         if soldier.id == me.id or soldier.team == me.team or (soldier.team ~= 1 and soldier.team ~= 2) or soldier.inVehicle then
@@ -131,11 +149,13 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         -- target, and an enemy facing this bot (10 m, 20 m if also firing).
         local facingMe = horizontalTo > 1e-3 and -(soldier.fwdX * hx + soldier.fwdZ * hz) / horizontalTo or 0
         local threat = facingMe > 0.9 and (soldier.firing and 20 or 10) or 0
+        local remembered = Threat.Value(combat.threats, soldier.id, Clock.now)
         -- Airborne: the bomb carrier first (both teams see who has it; killing it drops the bomb).
         local isCarrier = airborne and Airborne.IsCarrier(soldier.id)
         local score = distance + (1 - cosAngle) * 15 - (isAttacker and 40 or 0) - (isCurrent and 8 or 0) - threat
-            - (isCarrier and CARRIER_PRIORITY or 0)
-        table.insert(candidates, { soldier = soldier, score = score, distance = distance, peripheral = not inCone, carrier = isCarrier })
+            - (isCarrier and CARRIER_PRIORITY or 0) - math.min(remembered * 3.0, 30.0)
+        table.insert(candidates, { soldier = soldier, score = score, distance = distance, peripheral = not inCone,
+            carrier = isCarrier, facingMe = facingMe, remembered = remembered })
     end
 
     -- Sight checks only for the best few (4 -> 2 by load; checking all is too slow); the first visible one wins.
@@ -148,6 +168,13 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         local candidate = candidates[i]
         local soldier = candidate.soldier
         local chest = soldier.position + vector.create(0, Perception.ChestHeight(soldier.pose), 0)
+        local smokeBetween = Perception.IsSmokeBetween(me.eye, chest)
+        if smokeBetween then
+            combat.smokeMemory = combat.smokeMemory or {}
+            combat.smokeMemory[soldier.id] = { position = soldier.position, at = Clock.now,
+                confidence = math.min(1.0, (combat.smokeMemory[soldier.id] and combat.smokeMemory[soldier.id].confidence or 0.0) + 0.25) }
+            Stats.Add("smokeMemoryChecks")
+        end
         Stats.Add("sightChecks_team" .. tostring(me.team))
         if Perception.IsShotBlocked(bot, me.eye, chest, alive, soldier) then
             Stats.Add("sightChestBlocked")
@@ -176,7 +203,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             end
             -- The attacker behind foliage or a fence: shoot back if bullets get through, but never through smoke.
             local attacker = combat.attackerTimer > 0 and soldier.id == combat.attackerId
-            if not attacker or Perception.IsSmokeBetween(me.eye, chest)
+            if not attacker or smokeBetween
                 or Perception.TraceLineOfFire(me.eye, chest, alive, me.id, me.team, soldier.id) ~= "none" then
                 continue
             end
@@ -184,6 +211,25 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         end
         best = candidate
         break
+    end
+
+    -- Keep a confirmed target for a short commitment window. A fresh attacker
+    -- or a close threat can still break the lock immediately. This prevents
+    -- target ping-pong when two enemies cross the cone on adjacent scans.
+    if best and target and combat.targetVisible and target.id ~= best.soldier.id
+        and Clock.now < (combat.targetLockUntil or 0)
+        and not (combat.attackerTimer > 0 and best.soldier.id == combat.attackerId)
+        and best.distance > ALWAYS_NOTICE_RANGE then
+        local currentChest = target.position + vector.create(0, Perception.ChestHeight(target.pose), 0)
+        if not Perception.IsShotBlocked(bot, me.eye, currentChest, alive, target)
+            and best.score > (combat.targetScore or 0) - 18.0 then
+            local dx, dz = target.position.x - feet.x, target.position.z - feet.z
+            local currentDistance = math.sqrt(dx * dx + dz * dz + (target.position.y - feet.y) ^ 2)
+            best = { soldier = target, score = combat.targetScore or currentDistance, distance = currentDistance,
+                peripheral = false, carrier = false, facingMe = combat.targetFacingMe or 0.0,
+                remembered = Threat.Value(combat.threats, target.id, Clock.now) }
+            Stats.Add("targetCommitKeeps")
+        end
     end
 
     -- Noticing takes time: longer far away, for a prone target and at the edge of vision; much shorter for someone
@@ -211,7 +257,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             entry.at = Clock.now
             combat.noticeId = soldier.id
             combat.noticeProgress = entry.progress
-            local need = (0.1 + best.distance * 0.008) * (1 - 0.5 * profile.awareness)
+            local need = (0.1 + best.distance * 0.008) * profile.noticeScale
             if Perception.IsProne(soldier.pose) then
                 need *= 2
             end
@@ -249,8 +295,17 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
 
     if engage then
         target = best.soldier
+        if combat.targetId ~= target.id then
+            combat.targetSwitches = (combat.targetSwitches or 0) + 1
+            combat.targetLastSwitchAt = Clock.now
+        end
         combat.targetId = target.id
         combat.targetVisible = true
+        combat.targetScore = best.score or best.distance
+        combat.targetConfidence = math.clamp(1 - (best.distance / math.max(engageRange * 1.25, 1.0)), 0.15, 1.0)
+        combat.targetFacingMe = best.facingMe or 0.0
+        combat.targetLockUntil = Clock.now + (0.55 + 0.65 * profile.targetCommit)
+            * (1 - 0.25 * profile.reaction)
         combat.aimHead = best.head == true
         combat.noticeId = nil
         combat.noticeBy = nil
@@ -258,6 +313,8 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         if best.carrier then
             Stats.Add("carrierTargetScans") -- (a scan that picked the bomb carrier)
         end
+        Threat.Touch(combat.threats, target.id, 1.2 + (best.facingMe > 0.9 and 0.8 or 0.0),
+            target.position, Clock.now, "visual")
         local p = target.position
         if target.fwdX * (feet.x - p.x) + target.fwdZ * (feet.z - p.z) > 0.9 * math.max(math.sqrt((feet.x - p.x) ^ 2 + (feet.z - p.z) ^ 2), 1e-3) then
             Stats.Add("threatTargets") -- the target chosen faces this bot
@@ -268,12 +325,17 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
             combat.lostTargetId = target.id
             combat.lostTargetAt = Clock.now
             combat.lastSeen = target.position
-            combat.lastSeenTimer = (2.5 + math.random() * 1.5) * memory
+            local smoke = combat.smokeMemory and combat.smokeMemory[target.id]
+            local smokeBonus = smoke and Clock.now - smoke.at < 3.0 and 1.2 * smoke.confidence or 0.0
+            combat.lastSeenTimer = (2.5 + math.random() * 1.5 + smokeBonus) * memory
             Stats.Add("targetsLost")
         end
         target = bestAny
         combat.targetId = target and target.id or nil
         combat.targetVisible = false
+        combat.targetScore = 0.0
+        combat.targetConfidence = 0.0
+        combat.targetFacingMe = 0.0
         combat.aimHead = false
         -- Gunfire heard, nothing in sight: watch that way, unless watching a fresher spot. Not while holding an interact
         -- button (the watch would break the arm / defuse / tower / gun hold).

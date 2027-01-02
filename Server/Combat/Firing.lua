@@ -124,12 +124,10 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         local baseCover = combat.temperament == "suppressor" and 0.75 or combat.temperament == "rusher" and 0.45 or 0.6
         local coverChance = math.clamp(baseCover + 0.38 * profile.cover * temperamentCover, 0, 0.99)
         combat.engageCover = not bot.cover.active and distance > 20 and distance < 70 and math.random() < coverChance
-        -- Faster up close: 0.20-0.35 s within 8 m, blending into the far timing by 24 m (automatics kill in
-        -- 0.25-0.55 s up close).
-        local u = math.random()
-        local near = math.clamp((distance - 8) / 16, 0, 1)
-        combat.reactionTimer = ((0.20 + u * 0.15) * (1 - near) + (0.25 + u * 0.35 + distance * 0.004) * near) *
-            (combat.pace or 1.0) * profile.reactionScale
+        -- BF1-style reaction includes turn direction, confirmation strength and
+        -- suppression. The result stays within the existing reaction budget.
+        combat.reactionTimer = Aiming.ReactionDelay(distance, combat.targetFacingMe, profile,
+            combat.pace, combat.suppression, combat.targetConfidence)
         combat.settleTime = 0
         combat.burstShotsLeft = 0
         combat.burstShotIndex = 0
@@ -332,7 +330,13 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
             -- a semi / bolt gun fires single aimed shots.
             if automatic then
                 local u = math.random()
-                combat.burstShotsLeft = distance < 15 and 4 + math.floor(u * 5) or distance < 40 and 2 + math.floor(u * 3) or 1 + math.floor(u * 2)
+                local burstBias = math.clamp((combat.targetSpeed or 0) / 8, 0, 1)
+                local suppressionCut = math.clamp(combat.suppression or 0, 0, 1)
+                combat.burstShotsLeft = distance < 15 and 4 + math.floor(u * 5)
+                    or distance < 40 and 2 + math.floor(u * 3)
+                    or 1 + math.floor(u * 2)
+                combat.burstShotsLeft = math.max(1, combat.burstShotsLeft
+                    - math.floor(burstBias * 1.5 + suppressionCut * 1.5))
                 -- A suppressor holds the trigger one round longer past 15 m.
                 if combat.temperament == "suppressor" and distance >= 15 then
                     combat.burstShotsLeft += 1

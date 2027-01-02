@@ -58,6 +58,10 @@ end
 -- horizontal, dx, dy, dz (eye to aim point), yawError, commandedPitch }, or nil when the target is right on top of it.
 function Aiming.Aim(bot, combat, me, target, deltaTime)
     local steer = bot.steer
+    local profile = Behavior.For(bot.player.teamId)
+    local reactionAxis = profile.reaction or 0.0
+    local battleAxis = profile.battle or 0.0
+    local driftScale = profile.aimDrift or 1.0
     local feet, position = me.feet, target.position
     local dx, dz = position.x - feet.x, position.z - feet.z
     -- Chest height by the target's live pose; its head when only the head shows over cover.
@@ -79,19 +83,26 @@ function Aiming.Aim(bot, combat, me, target, deltaTime)
     end
 
     -- The aim error drifts to each new draw over ~0.17 s; snapping to it made the view shake with automatics.
-    local ease = math.min(1, deltaTime * 6)
+    local ease = math.min(1, deltaTime * (5.0 + 2.0 * reactionAxis))
     combat.aimErrorYaw += (combat.aimErrorTargetYaw - combat.aimErrorYaw) * ease
     combat.aimErrorPitch += (combat.aimErrorTargetPitch - combat.aimErrorPitch) * ease
+    -- A slow, continuous drift feels like a hand holding the sight. It is
+    -- deliberately low frequency so automatic fire does not become frame noise.
+    combat.aimDriftPhase = (combat.aimDriftPhase or 0.0) + deltaTime * (0.75 + 0.25 * battleAxis)
+    local drift = 0.0035 * driftScale
+    local driftYaw = math.sin(combat.aimDriftPhase) * drift
+    local driftPitch = math.cos(combat.aimDriftPhase * 0.83) * drift * 0.72
 
     -- Closed loop on the live body forward against the target direction; positive cross(forward, dir) raises view yaw.
     local dirX, dirZ = dx / horizontal, dz / horizontal
     local facing = me.fwdX * dirX + me.fwdZ * dirZ
     local cross = me.fwdX * dirZ - me.fwdZ * dirX
-    local yawError = math.atan2(cross, facing) + combat.aimErrorYaw
+    local yawError = math.atan2(cross, facing) + combat.aimErrorYaw + driftYaw
     -- Plus the learned pitch trim (the gun sits above the commanded aim) once sights are up, past ADS_RANGE.
     local distance = math.sqrt(horizontal * horizontal + dy * dy)
     local trim = distance > Aiming.ADS_RANGE and (combat.pitchTrim or 0) or 0
-    local commandedPitch = math.clamp(Aiming.PITCH_SIGN * math.atan2(dy, horizontal) + combat.aimErrorPitch + trim, -1.4, 1.4)
+    local commandedPitch = math.clamp(Aiming.PITCH_SIGN * math.atan2(dy, horizontal)
+        + combat.aimErrorPitch + driftPitch + trim, -1.4, 1.4)
     combat.aimPoint = vector.create(feet.x + dx, feet.y + me.eyeHeight + dy, feet.z + dz)
     local step = Aiming.TURN_RATE * deltaTime
     -- Damped (80 ms time constant; the full error per tick overshoots since the body trails a tick), plus the target's
@@ -134,11 +145,25 @@ function Aiming.DrawShotError(combat, automatic, distance, profile)
         * (1 + math.min(combat.targetSpeed, 8) * 0.08)
         * (combat.proneHold > 0 and 0.7 or combat.crouchHold > 0 and 0.85 or 1)
         * (1 + combat.suppression)
+        * (0.90 + 0.12 * (profile.aimDrift or 1.0))
     local rangeSteady = 1 - 0.45 * math.clamp((distance - 30) / 40, 0, 1)
-    local scaled = sigma * SHOT_ERROR_SCALE * rangeSteady * profile.errorScale * Aiming.ErrorScale()
+    local scaled = sigma * SHOT_ERROR_SCALE * rangeSteady * (profile.errorScale or 1.0) * Aiming.ErrorScale()
     combat.aimErrorTargetYaw = Aiming.Normal(scaled)
     combat.aimErrorTargetPitch = Aiming.Normal(scaled)
     return scaled
+end
+
+-- Shared reaction model. Targeting supplies the target's view cosine so a
+-- threat already facing the Bot is confirmed faster than a peripheral target.
+function Aiming.ReactionDelay(distance, facingMe, profile, pace, suppression, confidence)
+    local u = math.random()
+    local near = math.clamp((distance - 8) / 16, 0, 1)
+    local base = (0.20 + u * 0.15) * (1 - near) + (0.25 + u * 0.35 + distance * 0.004) * near
+    local turnPenalty = 0.12 * math.clamp((1 - math.max(facingMe or 0.0, -1.0)) * 0.5, 0, 1)
+    local confidencePenalty = 0.10 * (1 - math.clamp(confidence or 0.0, 0, 1))
+    local suppressionPenalty = 0.10 * math.clamp(suppression or 0.0, 0, 1)
+    return (base + turnPenalty + confidencePenalty + suppressionPenalty)
+        * (pace or 1.0) * (profile.reactionScale or 1.0)
 end
 
 return Aiming

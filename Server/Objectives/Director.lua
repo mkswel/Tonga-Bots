@@ -14,6 +14,8 @@ local Director = {}
 
 local PERIOD = 1.0
 local LOG_PERIOD = 30.0
+local COMMIT_MIN = 5.0
+local COMMIT_MAX = 18.0
 
 local timer = 0.0
 local logTimer = 0.0
@@ -40,12 +42,34 @@ local function capturing(unit, point, team)
         and Points.IsInside(point, unit.bot.player)
 end
 
-local function trackAttack(unit, point)
-    local o = unit.bot.objective
-    local changed = o.directorKey ~= point.key or o.directorRole ~= 1
+local function assignmentBonus(o, key, profile)
+    if o.directorKey ~= key then
+        return 0.0
+    end
+    local age = Clock.now - (o.directorAssignedAt or -1e9)
+    local hold = o.directorCommitUntil and o.directorCommitUntil > Clock.now
+    if not hold then
+        return age < 3.0 and 90.0 or 0.0
+    end
+    return 250.0 * profile.targetCommit
+end
+
+local function markAssignment(o, key, role, profile)
+    local changed = o.directorKey ~= key or o.directorRole ~= role
     if changed then
-        o.directorKey = point.key
-        o.directorRole = 1
+        o.directorKey = key
+        o.directorRole = role
+        o.directorAssignedAt = Clock.now
+        local duration = COMMIT_MIN + 7.0 * profile.targetCommit + 2.0 * profile.focus
+        o.directorCommitUntil = Clock.now + math.clamp(duration, COMMIT_MIN, COMMIT_MAX)
+    end
+    return changed
+end
+
+local function trackAttack(unit, point, profile)
+    local o = unit.bot.objective
+    local changed = markAssignment(o, point.key, 1, profile)
+    if changed then
         Stats.Add("directorAssignments")
     end
     local distance = flat(point.position, unit.position)
@@ -122,12 +146,12 @@ local function updateTeam(team, units, objectives, logNow)
             local best, bestScore = 1, math.huge
             for f = 1, nf do
                 local score = flat(objectives[f].position, u.position) + counts[f] * 200 - (f == keep and 60 or 0)
+                    - assignmentBonus(o, objectives[f].key, profile)
                 if score < bestScore then
                     best, bestScore = f, score
                 end
             end
-            o.directorKey = objectives[best].key
-            o.directorRole = 3
+            markAssignment(o, objectives[best].key, 3, profile)
             counts[best] += 1
         end
     else
@@ -166,6 +190,7 @@ local function updateTeam(team, units, objectives, logNow)
                             if d <= maxGuardDist then
                                 local score = d - (guards[f] > 0 and 250 or 0) - (contested(f) and 300 or 0)
                                     - ((singleFrontHeld and f == singleFrontHeld) and 180 or 0)
+                                    - assignmentBonus(u.bot.objective, objectives[f].key, profile)
                                 if score < bestScore then
                                     bestUnit, bestFlag, bestScore = u, f, score
                                 end
@@ -178,8 +203,7 @@ local function updateTeam(team, units, objectives, logNow)
                 break
             end
             bestUnit.used = true
-            bestUnit.bot.objective.directorKey = objectives[bestFlag].key
-            bestUnit.bot.objective.directorRole = 2
+            markAssignment(bestUnit.bot.objective, objectives[bestFlag].key, 2, profile)
             guards[bestFlag] += 1
             counts[bestFlag] += 1
             budget -= 1
@@ -189,11 +213,12 @@ local function updateTeam(team, units, objectives, logNow)
         for _, u in ipairs(units) do
             attackers += u.used and 0 or 1
         end
-        local share = hostile > 1 and ((attackers + hostile - 1) // hostile) or (attackers + 1)
+        local attackBudget = math.max(1, math.ceil(attackers * profile.attackBias))
+        local share = hostile > 1 and math.max(1, (attackBudget + hostile - 1) // hostile) or (attackBudget + 1)
         for _, u in ipairs(units) do
             local f = u.capture
             if f and counts[f] < share then
-                trackAttack(u, objectives[f])
+                trackAttack(u, objectives[f], profile)
                 u.used = true
                 counts[f] += 1
                 Stats.Add("directorCaptureKeeps")
@@ -204,7 +229,7 @@ local function updateTeam(team, units, objectives, logNow)
                 local o = u.bot.objective
                 local f = indexOf(o.directorKey)
                 if f and o.directorRole == 1 and not held(f) then
-                    trackAttack(u, objectives[f])
+                    trackAttack(u, objectives[f], profile)
                     local progressing = Clock.now - o.directorProgressAt < 45 * (1 + 0.6 * profile.focus)
                     -- (Inside counts too: a staging flag between sectors isn't capturable, so the capture keep above misses it.)
                     local inside = Points.IsInside(objectives[f], u.bot.player)
@@ -230,6 +255,7 @@ local function updateTeam(team, units, objectives, logNow)
                     if not held(f) and f ~= previous and not (uncovered and counts[f] > 0) and counts[f] < share then
                         local retake = Points.RecentlyLost(objectives[f], team)
                         local score = flat(objectives[f].position, u.position) + counts[f] * (retake and 700 or 1400)
+                        score -= assignmentBonus(o, objectives[f].key, profile)
                         score -= contested(f) and 350 * (1 + 0.75 * profile.battle - 0.5 * profile.flank) or 0
                         score -= objectives[f].team == 0 and 250 or 0
                         score -= retake and 600 or 0
@@ -247,7 +273,7 @@ local function updateTeam(team, units, objectives, logNow)
                     end
                 end
                 if best then
-                    trackAttack(u, objectives[best])
+                    trackAttack(u, objectives[best], profile)
                     u.used = true
                     counts[best] += 1
                 end

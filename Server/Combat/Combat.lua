@@ -13,6 +13,7 @@ local Water = require('../Movement/Water')
 local BadGoals = require('../Movement/BadGoals')
 local Perception = require('Perception')
 local Targeting = require('Targeting')
+local Threat = require('Threat')
 local Aiming = require('Aiming')
 local Weapon = require('Weapon')
 local Firing = require('Firing')
@@ -133,6 +134,14 @@ local function newState()
         attackerTimer = 0.0,
         suppression = 0.0,        -- 0..1, from hits and near misses; decays 0.35 / s
         pendingHits = {},         -- { attackerId, damage } queued by the Soldier:Damage hook
+        threats = Threat.NewState(6, 11.0), -- recent threats, decayed instead of replaced on every scan
+        targetScore = 0.0,        -- score of the current target after threat and tactical bonuses
+        targetConfidence = 0.0,   -- 0..1, confirmation strength used by reaction and switching
+        targetLockUntil = 0.0,    -- short commitment window against target ping-pong
+        targetLastSwitchAt = -1e9,
+        targetSwitches = 0,
+        targetFacingMe = 0.0,     -- target's view cosine toward this Bot, set by Targeting
+        smokeMemory = {},         -- short-lived last-known positions for targets hidden by smoke
         -- Aim (Aiming).
         aimErrorYaw = 0.0,        -- the added aim error in effect, easing toward the target draw
         aimErrorPitch = 0.0,
@@ -141,6 +150,7 @@ local function newState()
         gunReading = nil,         -- the gun's shoot space last aiming tick: { muzzle, forward }
         aimErrorTargetYaw = 0.0,  -- drawn per scan and per shot
         aimErrorTargetPitch = 0.0,
+        aimDriftPhase = math.random() * (2 * math.pi), -- low-frequency hand drift, continuous across a burst
         bulletSpeed = 600.0,      -- the gun in hand's muzzle speed and gravity (Weapon.Info; these defaults otherwise)
         bulletGravity = 9.81,
         falloffEnd = 0,
@@ -218,6 +228,11 @@ function Combat.Reset(bot)
     combat.targetId, combat.targetVisible, combat.engagedId, combat.noticeId = nil, false, nil, nil
     combat.noticeProgress, combat.aimHead, combat.engageCover = 0.0, false, false
     combat.suppression = 0.0
+    Threat.Reset(combat.threats)
+    combat.targetScore, combat.targetConfidence = 0.0, 0.0
+    combat.targetLockUntil, combat.targetLastSwitchAt = 0.0, -1e9
+    combat.targetSwitches, combat.targetFacingMe = 0, 0.0
+    table.clear(combat.smokeMemory)
     combat.attackerId, combat.attackerTimer = nil, 0.0
     combat.lastSeen, combat.lastSeenTimer = nil, 0.0
     combat.lostTargetId, combat.lostTargetAt = nil, -1e9
@@ -227,6 +242,7 @@ function Combat.Reset(bot)
     combat.bulletSpeed, combat.bulletGravity, combat.falloffEnd = 600.0, 9.81, 0
     combat.burstShotsLeft, combat.burstShotIndex, combat.burstPause = 0, 0, 0.0
     combat.reactionTimer, combat.settleTime = 0.0, 0.0
+    combat.aimDriftPhase = math.random() * (2 * math.pi)
     combat.zoomActive, combat.zoomHeld, combat.suppressFireTime = false, 0.0, 0.0
     combat.proneHold, combat.crouchHold, combat.crouchRest = 0.0, 0.0, 0.0
     combat.movedLastTick = false
