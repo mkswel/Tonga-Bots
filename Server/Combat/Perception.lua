@@ -162,6 +162,16 @@ function Perception.Downed()
     return downedList
 end
 
+-- The engine can expose isAlive while the soldier is already in man-down.
+-- maxHealth is unreliable on some builds. A known zero current health is a veto.
+function Perception.CanAct(soldier)
+    if not soldier or not soldier.isValid or soldier.isInteractiveManDown or not soldier.isAlive then
+        return false
+    end
+    local health = soldier.health
+    return health == nil or health > 0
+end
+
 function Perception.Snapshot()
     -- Man-down soldiers go to Perception.Downed (revives), not to the alive list.
     local all = PlayerManager:GetSoldierSnapshot()
@@ -190,6 +200,14 @@ function Perception.Snapshot()
     local alive, downed = {}, {}
     local driftSq = EXPOSED_POS_MAX_DRIFT * EXPOSED_POS_MAX_DRIFT
     for _, entry in ipairs(all) do
+        local soldier = entry.soldier
+        if not soldier or not soldier.isValid or not entry.player or not entry.player.isValid or entry.player.soldier ~= soldier then
+            continue
+        end
+        entry.manDown = entry.manDown or soldier.isInteractiveManDown
+        if not entry.manDown and not Perception.CanAct(soldier) then
+            continue
+        end
         if not entry.inVehicle then
             table.insert(entry.manDown and downed or alive, entry)
         elseif not entry.manDown and gunPostByPlayer and gunPostByPlayer[entry.id] then

@@ -773,7 +773,7 @@ local function besideTeammate(player, squadOnly, atArmed, ashoreOnly, targets, m
         -- Living teammate on foot inside the combat area, not in combat (game's own 5 s rule; never block
         -- enemy-flag / proximity spawns, which starved Breakthrough/Frontlines attackers).
         if mate ~= player and not (triedMates and triedMates[mate.id])
-            and mate.soldier and mate.soldier.isAlive and not mate.inVehicle then
+            and not mate.inVehicle and Perception.CanAct(mate.soldier) then
             local at = mate.soldier.worldTransform and mate.soldier.worldTransform.trans
             if not at or Game:IsOutsideCombatArea(at, player.teamId) then
                 -- Skip teammates outside the combat area (prevents instant deserter spawns).

@@ -10,6 +10,8 @@ MODULES = (
     "Server/Combat/Aiming", "Server/Combat/WeaponArcs", "Server/Movement/Defensive",
     "Server/Combat/TankGun", "Server/Combat/Cover", "Server/Movement/Doors",
     "Server/Movement/Steering", "Server/Movement/Navigator",
+    "Server/Bot", "Server/BotManager", "Server/Revive", "Server/Combat/Perception",
+    "Server/Combat/Combat", "Server/Combat/Grenades",
 )
 
 
@@ -31,6 +33,9 @@ def main():
                 source = (ROOT / (module + ".lua")).read_text(encoding="utf-8-sig")
                 output.write(f'sources["{Path(module).name}"] = [====[{source}]====]\n')
             output.write((ROOT / "Tests/combat_quality.luau").read_text(encoding="utf-8"))
+            output.write("\nlocal infantry = [====[")
+            output.write((ROOT / "Tests/infantry.luau").read_text(encoding="utf-8"))
+            output.write("]====]\nassert(loadstring(infantry, 'infantry'))(sources)\n")
         return subprocess.call([str(luau), str(suite)])
 
 

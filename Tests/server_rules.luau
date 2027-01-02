@@ -655,6 +655,7 @@ local function vehicleCase(kind, team, disableDuringWait)
     players = { b.player }
     local bundle = kind == 'plane' and 'vehicles/Vehicle_Airplane_Spitfire' or 'vehicles/Vehicle_Tank_Test'
     local spawner = { uniqueId = 1, isValid = true, offersVehicles = true, canGiveVehicle = true,
+        transform = { trans = vector.create(20, 5, 40) },
         vehicleReady = true, team = team, isEnabled = true, GetVehicleBundles = function() return { bundle } end }
     spawners = { spawner }
     capturePoints = { { uniqueId = 99, isValid = true, GetSpawner = function() return spawner end } }
@@ -692,6 +693,7 @@ do
     local function tankSpawner(uniqueId)
         return { uniqueId = uniqueId, isValid = true, offersVehicles = true, canGiveVehicle = true,
             vehicleReady = true, team = 1, isEnabled = true,
+            transform = { trans = vector.create(20, 5, 40) },
             GetVehicleBundles = function() return { bundle } end }
     end
 
@@ -712,6 +714,58 @@ do
         'a ground vehicle spawner without an HQ capture-point link stays deployable')
 end
 print('PASS ground vehicle spawners are not restricted to an HQ capture-point link')
+
+do
+    local bundle = 'vehicles/Vehicle_Tank_Test'
+    local function attempt(change, late, description)
+        boot()
+        kit('Gameplay/Kits/UKTanker', { [0] = { weapon('crew/gun', 6) } })
+        local b = bot(1)
+        local point = { uniqueId = 11, isValid = true, offersVehicles = true, canGiveVehicle = true,
+            vehicleReady = true, team = 1, isEnabled = true, transform = { trans = vector.create(20, 5, 40) },
+            GetVehicleBundles = function() return { bundle } end }
+        players, spawners = { b.player }, { point }
+        local deploys = host.require('TankDeploys')
+        deploys.Reset()
+        deploys.Update(6)
+        if late then
+            check(deploys.Begin(b), 'valid initial reservation before ' .. description)
+            change(point, b)
+            check(not deploys.Continue(b, 5) and not b.tankDeploy and not b.player.soldier, description)
+            check(not point.reservedBy or point.reservedBy.id == 99, 'no leaked reservation after ' .. description)
+        else
+            change(point, b)
+            check(not deploys.Begin(b) and not point.reservedBy, description)
+        end
+        return point
+    end
+    for _, late in ipairs({ false, true }) do
+        attempt(function(p) p.team = 2 end, late, 'wrong team')
+        attempt(function(p) p.team = 0 end, late, 'neutral point')
+        attempt(function(p) p.isEnabled = false end, late, 'disabled point')
+        attempt(function(p) p.transform = nil end, late, 'missing ground position')
+        attempt(function(p) p.offersVehicles = false end, late, 'infantry point')
+        attempt(function() host.Game.IsOutsideCombatArea = yes end, late, 'future sector')
+        attempt(function(p)
+            p.GetVehicleBundles = function(_, team)
+                return team and { bundle } or { 'vehicles/Vehicle_Airplane_Spitfire' }
+            end
+        end, late, 'airfield with faction tank catalogue')
+        attempt(function(p) p.GetVehicleBundles = function() return { 'vehicles/Vehicle_Halftrack_Test' } end end,
+            late, 'halftrack-only slot')
+        attempt(function(p) p.GetVehicleBundles = function() return { bundle, 'vehicles/Vehicle_Airplane_Test' } end end,
+            late, 'ambiguous slot')
+        attempt(function(p) p.GetVehicleBundles = function() return { bundle, 'vehicles/Vehicle_Tank_Sturmtiger' } end end,
+            late, 'squad reinforcement')
+        attempt(function(p) p.GetVehicleBundles = function(_, team) return team and {} or { bundle } end end,
+            late, 'team catalogue no longer contains tank')
+    end
+    attempt(function(p) p.transform.trans = vector.create(25, 5, 40) end, true, 'slot moved while loading')
+    attempt(function(_, b) b.player.teamId = 2 end, true, 'bot changed team')
+    local p = attempt(function(pt) pt.reservedBy = { isValid = true, id = 99 } end, true, 'human took reservation')
+    check(p.reservedBy and p.reservedBy.id == 99, 'never steal or cancel a human reservation')
+end
+print('PASS ground slot identity, ownership, role and reservation through streaming')
 
 do
     local rules = boot()

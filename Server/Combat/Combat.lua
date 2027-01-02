@@ -31,6 +31,7 @@ local Airborne = require('../Objectives/Airborne')
 local Build = require('../Objectives/Build')
 local Mcoms = require('../Objectives/Mcoms')
 local Supplies = require('../Supplies')
+local Revive = require('../Revive')
 
 local function isHoldingInteract(bot)
     local rush = bot.objective and bot.objective.rush
@@ -672,7 +673,13 @@ local function fight(bot, combat, soldier, me, target, deltaTime, alive)
         -- the others only at 40% health or less).
         local health = Perception.HealthFraction(soldier.health, soldier.maxHealth)
         local noNewCover = armed ~= nil or (pushing and ((attackTarget ~= nil and Rush.IsAggressiveAttacker(bot)) or health > 0.4))
-        Cover.Update(bot, combat, me.transform, target, aim, health, live ~= nil and live.reloading, noNewCover, deltaTime, prevYaw)
+        local _, exposed = Cover.Update(bot, combat, me.transform, target, aim, health, live ~= nil and live.reloading,
+            noNewCover, deltaTime, prevYaw)
+        if exposed and Grenades.ScreenOpenGround(bot, soldier, me, target) then
+            clearZoom(combat)
+            combat.burstShotsLeft, combat.burstShotIndex = 0, 0
+            Grenades.Update(bot, soldier, me, deltaTime)
+        end
     end
     combat.movedLastTick = math.abs(move.forward) > 0.1 or math.abs(move.strafe) > 0.1
     return "hold"
@@ -778,18 +785,6 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
     if Behavior.ProEnabled() then
         combat.smokeAttackTimer = math.max(0.0, combat.smokeAttackTimer - deltaTime)
     end
-    if Behavior.ProEnabled() and not bot.meleeOnly and visible and bot.kitClass == "Medic"
-        and combat.smokeAttackTimer <= 0 and objective ~= nil then
-        local p = target.position
-        local dx, dz = p.x - me.feet.x, p.z - me.feet.z
-        local d = math.sqrt(dx * dx + dz * dz)
-        if d >= MEDIC_SMOKE_MIN_RANGE and d <= MEDIC_SMOKE_MAX_RANGE and math.random() < MEDIC_SMOKE_CHANCE then
-            if Grenades.SmokeAt(bot, soldier, vector.create(p.x, p.y, p.z), "attacking the objective") then
-                combat.smokeAttackTimer = 20 + math.random() * 15
-                Stats.Add("attackSmokes")
-            end
-        end
-    end
     -- An active objective interact hold (isHoldingInteract: rush.hold, i.e. arming or defusing through Rush.lua; not
     -- Outpost's outpostHold) goes on before gear, anti-tank or revives (dropping interact restarts the timer).
     local commitChecked = false
@@ -832,7 +827,20 @@ function Combat.Update(bot, deltaTime, soldier, transform, alive, objective, own
         if bot.meleeOnly then
             return fightMeleeOnly(bot, combat, soldier, me, target, deltaTime)
         end
-        return fight(bot, combat, soldier, me, target, deltaTime, alive)
+        local decision, destination, running = fight(bot, combat, soldier, me, target, deltaTime, alive)
+        -- Defensive smoke and urgent tasks have first use of the medic's supply.
+        if decision == "hold" and Behavior.ProEnabled() and bot.kitClass == "Medic"
+            and combat.smokeAttackTimer <= 0 and objective and not bot.revive and not Melee.IsLocked(bot)
+            and not isHoldingInteract(bot) and not bot.action.interact and bot.grenades.timer <= 0 then
+            local p = target.position
+            local d = math.sqrt((p.x - feet.x)^2 + (p.z - feet.z)^2)
+            if d >= MEDIC_SMOKE_MIN_RANGE and d <= MEDIC_SMOKE_MAX_RANGE and math.random() < MEDIC_SMOKE_CHANCE
+                and Grenades.SmokeAt(bot, soldier, p, "attacking the objective") then
+                combat.smokeAttackTimer = 20 + math.random() * 15
+                Stats.Add("attackSmokes")
+            end
+        end
+        return decision, destination, running
     end
 
     combat.engagedId = nil -- seen again later: react again
@@ -970,6 +978,9 @@ local function onDamage(soldier, info, giverInfo)
     -- (Hit = in combat for a few seconds: no squadmate deploys on it - Perception.InCombat, BotSpawner.)
     if damage > 0 and victimPlayer then
         Perception.NoteHurt(victimPlayer.id)
+        if victim and victim.revive and victim.revive.started then
+            Revive.OnHurt(victim, soldier)
+        end
         if not roundOver then
             Melee.OnDamage(soldier, info, giverInfo, victim, getBot)
         end

@@ -8,9 +8,11 @@ full round with only a few friends, or alone.
 - Play the objectives: capture flags, arm and defend MCOMs, push through sectors.
 - Fight with real weapons, throw grenades, and fire rockets at tanks.
 - Seek nearby cover, sprint toward more distant cover, and try a slide after a sustained sprint.
+- When no nearby cover is reachable, use available smoke to screen the space between the bot and its enemy.
 - Use sheltered entrances on the way to objectives, including open approaches to bunkers.
-- Revive teammates, give out ammo and health, and build fortifications.
-- Drive tanks and transports, ride along as gunners, and fly planes.
+- Use the game's revive interaction for teammates. Taking damage interrupts the bot's rescue attempt.
+- Give out ammo and health, and build fortifications.
+- Deploy tanks at compatible team spawns, drive transports, ride along as gunners, and fly planes.
 - Land on the beaches of Wake Island and Iwo Jima by boat, or swim ashore.
 - Join squads, real players' squads too. If you are in a squad, you are its leader and your bots follow you.
 - Leave to make room when a real player joins, and come back when they leave.

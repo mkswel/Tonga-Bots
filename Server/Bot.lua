@@ -10,6 +10,8 @@ local Navigator = require('Movement/Navigator')
 local Bounds = require('Movement/Bounds')
 local Combat = require('Combat/Combat')
 local Melee = require('Combat/Melee')
+local Perception = require('Combat/Perception')
+local TankGun = require('Combat/TankGun')
 local Objectives = require('Objectives')
 local Revive = require('Revive')
 local Supplies = require('Supplies')
@@ -57,8 +59,8 @@ end
 
 -- Within this many metres (flat) of its assigned downed teammate, a reviver keeps going with an enemy in view.
 local REVIVE_UNDER_FIRE_RANGE = 20.0
--- Short window to defer thinking when Player:Killed arrives before the engine updates soldier.isAlive / snapshot.
-local KILL_GUARD_TIME = 0.5
+-- Wait for consistent live readings while BFV hands control back after a revive.
+local RECOVER_SECONDS = 0.75
 local SWIM_IDLE_INPUT = 0.1 -- maximum combined forward and strafe input for a swim exit from rest
 Bot.__index = Bot
 
@@ -102,7 +104,7 @@ function Bot:ResetLife()
     self.untrackedVehicle = nil
     self.shipBorneFrom = nil
     self.boatLandedAt = nil
-    self.reviveStandWindow = nil
+    self.wasDown, self.downTime, self.heldForReviver = false, 0.0, false
     self.planeGunner = nil
     self.calm = false
     self.vehicleRoll = math.random()
@@ -112,8 +114,8 @@ function Bot:ResetLife()
     self.roamGoal = nil
     self.roamTries = 0
     self.defenseLast = nil -- (Heat's DEFENSE report: a respawn is a new arrival, not a walker that went back)
-    self.killedSoldier = nil
-    self.killedGuardUntil = 0.0
+    self.killedSoldier, self.downSoldier, self.recoverSince = nil, nil, nil
+    self.lastControlled, self.missingSince = nil, nil
     self.inputReleased = false
     Steering.Reset(self)
     Navigator.Reset(self)
@@ -136,7 +138,7 @@ function Bot:ForgetLevel()
     self.supplies, self.objective = nil, nil
     self.reviveIgnoreId, self.reviveIgnoreUntil = nil, nil
     self.build, self.idle, self.untrackedVehicle, self.shipBorneFrom, self.shipBorneAt, self._pendingSpawnBoat = nil, nil, nil, nil, nil, nil
-    self.boatLandedAt, self.reviveStandWindow, self.planeGunner, self.loadoutNames = nil, nil, nil, nil
+    self.boatLandedAt, self.planeGunner, self.loadoutNames = nil, nil, nil
     self.pendingLoadout, self.rulesMelee, self.meleeOnly = nil, nil, nil
     self.calm = false
     -- (Clear any developer-test overrides so a mid-test map change never leaves a bot locked.)
@@ -158,15 +160,66 @@ function Bot:Soldier()
         return nil
     end
     local soldier = self.player.soldier
-    return soldier and soldier.isValid and soldier.isAlive and not soldier.isInteractiveManDown and soldier or nil
+    if self.downSoldier or soldier == self.killedSoldier or not Perception.CanAct(soldier) then
+        return nil
+    end
+    return soldier
+end
+
+-- Called on *every* PreSim, including skipped AI turns. Return a controllable
+-- soldier, a confirmed downed body, or a transition in which neither input
+-- nor a new deployment is legal. A stale alive snapshot never grants control.
+function Bot:PollLife(down)
+    local body = self.player.soldier
+    if not body or not body.isValid then
+        self.recoverSince = nil
+        if self.downSoldier or self.killedSoldier or self.lastControlled then
+            self.missingSince = self.missingSince or Clock.now
+            if Clock.now - self.missingSince < RECOVER_SECONDS or Revive.IsActive(self.player) then
+                return nil, nil, true
+            end
+        end
+        return nil, nil, false
+    end
+    self.missingSince = nil
+    local downNow = body.isInteractiveManDown
+    if downNow or (down and down.soldier == body) then
+        self.downSoldier, self.recoverSince = body, nil
+        return nil, downNow and body or nil, not downNow
+    end
+    if not Perception.CanAct(body) or (body == self.killedSoldier and body ~= self.downSoldier) then
+        self.recoverSince = nil
+        return nil, nil, true
+    end
+    if self.downSoldier then
+        if Revive.IsActive(self.player) then
+            self.recoverSince = nil
+            return nil, nil, true
+        end
+        self.recoverSince = self.recoverSince or Clock.now
+        if Clock.now - self.recoverSince < RECOVER_SECONDS then
+            return nil, nil, true
+        end
+        -- A revive reuses the soldier. Discard pending bursts, grenades, gadgets
+        -- and locomotion left from before the fall without reapplying a loadout.
+        local smokeCooldown = self.grenades.smokeCooldown
+        Combat.Reset(self)
+        self.grenades.smokeCooldown = smokeCooldown
+        Supplies.Reset(self)
+        Steering.Reset(self)
+        self.fall, self.build, self.downSoldier, self.recoverSince = nil, nil, nil, nil
+        self.poseTimer = RECOVER_SECONDS
+    end
+    self.killedSoldier, self.lastControlled = nil, body
+    return body, nil, false
 end
 
 function Bot:IsHoldingFire()
     return self.sentLevels ~= nil and self.sentLevels[EntryInputActionEnum.EIAFire] == 1
 end
 
--- Called from Player:Killed: release all inputs immediately and guard the killed soldier briefly in case the kill
--- event arrives before the engine updates soldier.isAlive or Perception.Snapshot.
+-- A kill can precede the native state update. Elapsed time alone must never
+-- rearm that soldier. A new spawn or a confirmed down/recovery can do so.
 function Bot:OnKilled()
     local wasReleased = self.inputReleased == true
     local holdingFire = self:IsHoldingFire()
@@ -174,8 +227,8 @@ function Bot:OnKilled()
     RepairVehicles.Release(self)
     self:ReleaseInput()
     local soldier = self:IsValid() and self.player.soldier or nil
-    self.killedSoldier = soldier
-    self.killedGuardUntil = soldier and (Clock.now + KILL_GUARD_TIME) or 0.0
+    self.killedSoldier = soldier or self.lastControlled
+    self.recoverSince = nil
     if not wasReleased or holdingFire then
         Stats.Add("deadInputReleases")
     end
@@ -248,8 +301,29 @@ local function clearCombatInputState(bot)
     end
 end
 
--- Every PreSim tick while the bot has a living soldier. alive: this tick's soldier snapshot (Perception.Snapshot).
--- Exactly one side turns the view: combat ("hold") or the Navigator ("navigate" / "order"); objectives may take over.
+-- Clear transient movement and action state before yielding control to BFV.
+local function clearActions(self)
+    local move, action = self.move, self.action
+    move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
+    move.sprint, move.jump, move.prone, move.parachute, move.crouch, move.slide = false, false, false, false, false, false
+    for key, value in pairs(action) do
+        if type(value) == "boolean" then
+            action[key] = false
+        else
+            action[key] = 0
+        end
+    end
+    self.wantCrouch = false
+    self.defensiveSprint = false
+    clearCombatInputState(self)
+end
+
+-- A skipped think must not stretch a short press into a hold or stall a revive.
+function Bot:NeedsActionTick()
+    return self.move.crouch or self.move.slide or (self.revive and (self.revive.started or self.revive.facing))
+end
+
+-- Each living AI turn gives the view to combat, navigation or a native interaction.
 function Bot:Update(deltaTime, soldier, alive)
     self.lifeTime += deltaTime
     local move, action = self.move, self.action
@@ -260,18 +334,24 @@ function Bot:Update(deltaTime, soldier, alive)
     self.wantCrouch = false
     self.defensiveSprint = false
 
+    if self.revive and (self.revive.started or self.revive.facing) then
+        Revive.Update(self, soldier, soldier.worldTransform, deltaTime)
+        self:ApplyInput(soldier)
+        return
+    end
+
     -- In the build test (BuildTest.lua sets it): the test drives the bot.
     if self.buildTest then
         clearCombatInputState(self)
         self.buildTest.drive(self, soldier, soldier.worldTransform, deltaTime)
-        self:ApplyInput()
+        self:ApplyInput(soldier)
         return
     end
     -- In the vehicle test (VehicleTest.lua sets it): throttle only.
     if self.vehicleTestDrive then
         clearCombatInputState(self)
         move.forward = 1.0
-        self:ApplyInput()
+        self:ApplyInput(soldier)
         return
     end
     local profile = Behavior.For(self.player.teamId)
@@ -297,14 +377,14 @@ function Bot:Update(deltaTime, soldier, alive)
     -- A paratroop plane (Airborne) is not a vehicle to drive or ride: the bot sits until it jumps.
     if self.player.inVehicle and Airborne.InPlane(self, transform) then
         clearCombatInputState(self)
-        self:ApplyInput()
+        self:ApplyInput(soldier)
         return
     end
     -- A plane it was deployed into (Movement/Flying.lua): its own controls, no ground route.
     if self.flight and Flying.Update(self, deltaTime) then
         clearCombatInputState(self)
         Perf.Stop("driving", start)
-        self:ApplyInput()
+        self:ApplyInput(soldier)
         return
     end
     -- (A swim ashore - Driving's "swimming" - is on foot: combat first, as a walk to a vehicle.)
@@ -334,7 +414,7 @@ function Bot:Update(deltaTime, soldier, alive)
         Bounds.Update(self, hull and { trans = hull.position, forward = hull.forward or transform.forward, right = hull.right or transform.right } or transform,
             deltaTime, air and "air" or true)
         Perf.Stop("driving", start)
-        self:ApplyInput()
+        self:ApplyInput(soldier)
         return
     end
     self.steer.moveDecision = nil
@@ -405,6 +485,10 @@ function Bot:Update(deltaTime, soldier, alive)
         clearCombatInputState(self)
     end
     Perf.Stop("combat", start)
+    if self.revive and (self.revive.started or self.revive.facing) then
+        self:ApplyInput(soldier)
+        return
+    end
     start = Perf.Start()
     -- Who has the bot this tick (the idle report). Outside the combat area comes first (so Steering.Steer runs at most
     -- once per tick); otherwise combat, a vehicle, low ammo to a supplier, the objective, the hunt, else it stands.
@@ -494,7 +578,7 @@ function Bot:Update(deltaTime, soldier, alive)
     enforceFirestormMelee(self.action)
     Steering.ApplySlide(self, transform.trans, deltaTime)
     self:ApplyPose(soldier, deltaTime)
-    self:ApplyInput()
+    self:ApplyInput(soldier)
     Perf.Stop("inputPose", start)
 end
 
@@ -624,27 +708,19 @@ function Bot:IsCalm()
         and not self.buildTest and not self.vehicleTestDrive
 end
 
--- Lets go of every key (the view stays where it is): the round's end screen, death, or going man-down.
+-- Release every level once, even if the Lua cache and native input disagree.
+-- Never write an authoritative view while the engine owns the soldier.
 function Bot:ReleaseInput()
+    Revive.Reset(self)
     Melee.Clear(self, false)
-    local move, action = self.move, self.action
-    move.forward, move.strafe, move.turn, move.pitch, move.roll = 0, 0, 0, 0, 0
-    move.sprint, move.jump, move.prone, move.parachute, move.crouch, move.slide = false, false, false, false, false, false
-    for key, value in pairs(action) do
-        if type(value) == "boolean" then
-            action[key] = false
-        else
-            action[key] = 0
-        end
+    if self.flight and not self.tankGun then
+        self.input:ClearVehicleAim()
     end
-    self.wantCrouch = false
-    clearCombatInputState(self)
-    if self.sentLevels and not self.inputReleased then
-        -- Force a fresh EIAFire = 0 write on release transition even if cached state drifted.
-        self.sentLevels[EntryInputActionEnum.EIAFire] = nil
-    end
-    self:ApplyInput()
+    TankGun.Forget(self)
+    clearActions(self)
+    self.sentLevels, self.sentZoom, self.sentFlags = {}, nil, nil
     self.inputReleased = true
+    self:WriteInput(true)
 end
 
 -- Falling, after the think's own input: open the parachute in a long drop and roll on landing. The fall speed is the
@@ -700,34 +776,25 @@ function Bot:UpdateFall(transform, deltaTime)
     end
 end
 
--- Sustained crouch through the game's pose setter every 0.25 s - a held crouch button turns into prone in BFV.
+-- Use a short native crouch toggle on a real stance transition. Holding
+-- EIAClutch can turn into prone. Never force a pose through an animation.
 function Bot:ApplyPose(soldier, deltaTime)
-    if self.move.slide or Melee.IsLocked(self) then
-        return
-    end
-    self.reviveStandWindow = (self.reviveStandWindow or 0) - deltaTime
+    local move, action = self.move, self.action
     self.poseTimer -= deltaTime
-    if self.poseTimer > 0 then
-        return
-    end
-    self.poseTimer = 0.25
-    -- Never while prone is held; crouch only from standing, stand only from a crouch.
-    if self.move.prone then
+    if self.inputReleased or self.poseTimer > 0 or move.slide or move.crouch or move.prone or move.jump or move.parachute or move.sprint
+        or action.interact or action.melee or action.throwGrenade or action.reload or action.toolbox
+        or action.gadget1 or action.gadget2 or action.medPouch or action.selectWeapon ~= 0
+        or (self.grenades and self.grenades.timer > 0) or (self.supplies and self.supplies.action)
+        or (self.revive and self.revive.started) or Melee.IsLocked(self)
+        or (self.steer and self.steer.water.swimming) or (self.fall and self.fall.time > 0)
+        or self:Soldier() ~= soldier then
         return
     end
     local pose = soldier.pose
-    -- Stand up after a revive (a revived soldier comes back prone): only in the seconds after leaving man-down
-    -- (BotManager sets the window) - forcing Stand at any other time cuts into the engine's own movement states.
-    if pose == CharacterPoseType.CharacterPoseType_Prone and self.reviveStandWindow > 0 then
-        soldier:SetPose(CharacterPoseType.CharacterPoseType_Stand, true, true)
-        self.reviveStandWindow = 0
-        Stats.Add("stoodUpAfterRevive")
-        return
-    end
-    if self.wantCrouch and pose == CharacterPoseType.CharacterPoseType_Stand then
-        soldier:SetPose(CharacterPoseType.CharacterPoseType_Crouch, true, true)
-    elseif not self.wantCrouch and pose == CharacterPoseType.CharacterPoseType_Crouch then
-        soldier:SetPose(CharacterPoseType.CharacterPoseType_Stand, true, true)
+    if (self.wantCrouch and pose == CharacterPoseType.CharacterPoseType_Stand)
+        or (not self.wantCrouch and pose == CharacterPoseType.CharacterPoseType_Crouch) then
+        move.crouch = true
+        self.poseTimer = 0.5
     end
 end
 
@@ -741,10 +808,24 @@ function Bot:SetLevel(action, value)
     end
 end
 
-function Bot:ApplyInput()
+function Bot:ApplyInput(expected)
     if self.inputReleased then
         return
     end
+    local live = self:Soldier()
+    if not live or (expected and live ~= expected) then
+        self:ReleaseInput()
+        return
+    end
+    local reviving = self.revive and self.revive.started
+    if reviving or (self.revive and self.revive.facing) then
+        clearActions(self)
+        self.action.interact = reviving == true
+    end
+    self:WriteInput(reviving or Melee.IsLocked(self))
+end
+
+function Bot:WriteInput(nativeView)
     local input, move = self.input, self.move
     if not self.sentLevels then
         self.sentLevels = {}
@@ -764,8 +845,7 @@ function Bot:ApplyInput()
     self:SetLevel(EntryInputActionEnum.EIAJump, jump)
     self:SetLevel(EntryInputActionEnum.EIAVault, jump)
     self:SetLevel(EntryInputActionEnum.EIAToggleParachute, (move.jump or move.parachute) and 1 or 0)
-    -- ApplyPose handles sustained crouch. EIAClutch carries only the landing roll
-    -- and the timed crouch presses during a slide attempt.
+    -- Short crouch pulses also carry a landing roll or a slide attempt.
     self:SetLevel(EntryInputActionEnum.EIAProne, move.prone and 1 or 0)
     self:SetLevel(EntryInputActionEnum.EIAClutch, move.crouch and 1 or 0)
     local action = self.action
@@ -807,14 +887,14 @@ function Bot:ApplyInput()
     if action.fire then
         Stats.Add("fireTicks")
     end
-    if self.steer then
+    if self.steer and not nativeView then
         input.authoritativeAimingYaw = self.steer.viewYaw
         input.authoritativeAimingPitch = self.steer.viewPitch
     end
     -- In a vehicle seat, no soldier view: the gun follows the vehicle aim (input:SetVehicleAim) alone; with the view
     -- also sent, vehicle guns don't aim.
     local seated = (self.drive ~= nil and self.drive.phase ~= "walking" and self.drive.phase ~= "swimming") or self.flight ~= nil
-    local flags = seated and 0 or EntryInputFlags.AuthoritativeAiming
+    local flags = (nativeView or seated) and 0 or EntryInputFlags.AuthoritativeAiming
     if self.sentFlags ~= flags then
         self.sentFlags = flags
         input.flags = flags

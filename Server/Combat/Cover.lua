@@ -252,6 +252,10 @@ function Cover.Update(bot, combat, transform, target, aim, health, reloading, ar
             health < 0.6 + 0.25 * care and string.format("hurt (%d%%)", math.floor(health * 100)) or c.forFight and "new fight" or "pinned down", range,
             spot and string.format("taking %s cover %.1f m away", (sideX ~= 0 or sideZ ~= 0) and "corner" or "waist-high",
                 math.sqrt((spot.x - feet.x) ^ 2 + (spot.z - feet.z) ^ 2)) or "no cover within 12 m"))
+        -- The second result is a one-tick event, never inferred from idle/cooldown.
+        if not spot then
+            return false, true
+        end
     end
     if not c.active then
         return false

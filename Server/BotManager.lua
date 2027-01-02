@@ -1131,39 +1131,16 @@ function BotManager.OnEngineUpdate(deltaTime)
         local slot = bot.player.id % stride
         local thinks = (tickIndex + slot) % stride == 0
         start = Perf.Start()
-        -- The soldier from this tick's snapshot (living or downed) when fresh, saving calls into the game; else ask it.
-        local soldier, body = nil, nil
-        if thinks then
-            local entry = even and Perception.Find(alive, bot.player.id) or nil
-            local down = even and not entry and Perception.Find(Perception.Downed(), bot.player.id) or nil
-            if entry then
-                soldier, body = entry.soldier, entry.soldier
-            elseif down then
-                body = down.soldier
-            else
-                soldier, body = bot:Soldier(), bot.player.soldier
-            end
-        elseif bot:IsHoldingFire() then
-            -- On skipped stride frames, only bots currently holding fire check whether they went down or died.
-            local entry = even and Perception.Find(alive, bot.player.id) or nil
-            local down = even and not entry and Perception.Find(Perception.Downed(), bot.player.id) or nil
-            if down or (not entry and not bot:Soldier()) then
-                releaseIfNeeded(bot)
-            end
+        local down = Perception.Find(Perception.Downed(), bot.player.id)
+        local soldier, body, transitioning = bot:PollLife(down)
+        if not soldier then
+            releaseIfNeeded(bot)
+        end
+        if bot.tankDeploy and (soldier or body or transitioning) then
+            TankDeploys.Forget(bot)
         end
         Perf.Stop("soldierRead", start)
-        -- If Player:Killed arrived before the engine marked the soldier downed/dead, defer thinking briefly without
-        -- misclassifying the transition tick as downed or letting a stale alive snapshot re-submit fire.
-        local deferPostKill = false
-        if thinks and bot.killedSoldier then
-            if soldier == bot.killedSoldier and Clock.now < (bot.killedGuardUntil or 0.0) then
-                deferPostKill = true
-            else
-                bot.killedSoldier = nil
-                bot.killedGuardUntil = 0.0
-            end
-        end
-        if soldier and not deferPostKill and humans and farEvery > 1 then
+        if thinks and soldier and humans and farEvery > 1 and not bot:NeedsActionTick() then
             bot.farTurn = (bot.farTurn or math.random(1, 7)) + 1 -- (each bot its own slot)
             if bot.farTurn % farEvery ~= 0 and farFromHumans(livePosition(bot.player, soldier), humans) then
                 Stats.Add("farThinksSkipped")
@@ -1171,7 +1148,7 @@ function BotManager.OnEngineUpdate(deltaTime)
             end
         end
         -- A calm bot (Bot:IsCalm) thinks every other time while it only walks its order (Config.CalmBotsHalfRate).
-        if Config.CalmBotsHalfRate and thinks and soldier and not deferPostKill and bot.calm then
+        if Config.CalmBotsHalfRate and thinks and soldier and bot.calm and not bot:NeedsActionTick() then
             bot.calmTurn = (bot.calmTurn or 0) + 1
             if bot.calmTurn % 2 == 1 then
                 Stats.Add("calmThinksSkipped")
@@ -1180,27 +1157,20 @@ function BotManager.OnEngineUpdate(deltaTime)
         end
         local thinkDelta = math.min(bot.thinkTime, 0.25)
         if not thinks then
-            -- (keeps last tick's input)
-        elseif deferPostKill then
-            bot.thinkTime = 0.0
-            releaseIfNeeded(bot)
+            -- Living bots keep last tick's input. Inactive bots already released it above.
+        elseif transitioning then
+            bot.thinkTime, bot.deadTime = 0.0, 0.0
         elseif soldier then
             bot.thinkTime = 0.0
             bot.deadTime = 0.0
             bot.inputReleased = false
-            if bot.wasDown then
-                bot.wasDown = false
-                bot.reviveStandWindow = 10.0 -- (a squad revive's 6 s + 4 s - Bot:ApplyPose stands it up)
-            end
+            bot.wasDown = false
             bot.downTime = 0.0
             bot.heldForReviver = false
             bot:Update(thinkDelta, soldier, alive)
             bot.calm = bot:IsCalm()
         elseif body then
-            -- Downed: release held inputs once, then wait for a revive or give up.
-            releaseIfNeeded(bot)
-            -- Downed: no revive within Config.GiveUpSeconds, it gives up so it can respawn - up to 25 s later while a
-            -- reviver is on its way.
+            bot.deadTime = 0.0
             bot.downTime += bot.thinkTime
             bot.thinkTime = 0.0
             if not bot.wasDown then
@@ -1216,13 +1186,13 @@ function BotManager.OnEngineUpdate(deltaTime)
             if GameMode.IsAirborne() and bot.player.teamId ~= Mcoms.Teams() then
                 giveUpAfter = AIRBORNE_DEFENDER_GIVE_UP
             end
-            local waiting = Revive.IsIncoming(bot.player) and bot.downTime < giveUpAfter + 25
+            local waiting = Revive.IsActive(bot.player) or (Revive.IsIncoming(bot.player) and bot.downTime < giveUpAfter + 25)
             if bot.downTime >= giveUpAfter and waiting and not bot.heldForReviver then
                 bot.heldForReviver = true
                 Stats.Add("giveUpHeldForReviver")
                 Stats.Add("giveUpHeldTeam" .. tostring(bot.player.teamId))
             end
-            if bot.downTime >= giveUpAfter and not waiting then
+            if bot.downTime >= giveUpAfter and not waiting and body == bot.player.soldier and body.isValid and body.isInteractiveManDown then
                 local waited = bot.downTime
                 bot.heldForReviver = false
                 bot.downTime = 0.0
@@ -1235,7 +1205,6 @@ function BotManager.OnEngineUpdate(deltaTime)
                     waited, gaveUp and "gave up" or "not man-down, nothing to give up"))
             end
         else
-            releaseIfNeeded(bot)
             bot.downTime = 0.0
             bot.wasDown = false
             local elapsed = bot.thinkTime

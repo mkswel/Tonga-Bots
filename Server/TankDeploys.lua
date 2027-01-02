@@ -172,6 +172,46 @@ local function planesOpenFor(team, continuing)
     return free > 0
 end
 
+local function hasCallIn(bundles)
+    for _, name in ipairs(bundles) do
+        for _, mark in ipairs(CALL_INS) do
+            if name:lower():find(mark:lower(), 1, true) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- The faction catalogue alone cannot identify a physical tank spawn. Require a
+-- ground slot with a tank of its own, then intersect with the team's choices.
+local function tankChoices(spawner, team)
+    local all = spawner:GetVehicleBundles() or {}
+    if hasCallIn(all) then
+        return {}
+    end
+    local offered = {}
+    for _, name in ipairs(all) do
+        local asset = name:lower():match("([^/]+)$") or ""
+        if asset:match("^vehicle_tank_.+") then
+            offered[name] = true
+        elseif not asset:match("^vehicle_halftrack_.+") then
+            return {} -- aircraft, transport-only or ambiguous spawn
+        end
+    end
+    local result = {}
+    for _, name in ipairs(spawner:GetVehicleBundles(team) or {}) do
+        if offered[name] then
+            table.insert(result, name)
+        end
+    end
+    return result
+end
+
+local function validPosition(at)
+    return at and math.abs(at.x) < math.huge and math.abs(at.y) < math.huge and math.abs(at.z) < math.huge
+end
+
 local function rescan(deltaTime)
     scanTimer -= deltaTime
     if scanTimer > 0 then
@@ -183,15 +223,10 @@ local function rescan(deltaTime)
     local entity = iterator:Next()
     while entity do
         local spawner = VehicleSpawnerEntity(entity)
-        if spawner and spawner.offersVehicles then
+        if spawner and spawner.isValid and spawner.offersVehicles then
             -- A spawner offering a squad call-in is skipped whole.
-            local all = spawner:GetVehicleBundles()
-            local callIn = false
-            for _, name in ipairs(all) do
-                for _, mark in ipairs(CALL_INS) do
-                    callIn = callIn or name:find(mark, 1, true) ~= nil
-                end
-            end
+            local all = spawner:GetVehicleBundles() or {}
+            local callIn = hasCallIn(all)
             if not callIn then
                 table.insert(spawners, spawner)
             end
@@ -291,15 +326,14 @@ local function botAATanks(team)
 end
 
 local function allowed(name)
-    local lower = name:lower()
-    if not (lower:find("/vehicle_tank_", 1, true) or lower:find("/vehicle_halftrack_", 1, true)) then
+    if not name:lower():match("/vehicle_tank_[^/]+$") then
         return false
     end
     if isAATankBundle(name) then
         return false
     end
     for _, no in ipairs(NO_BOT) do
-        if name:find(no, 1, true) then
+        if name:lower():find(no:lower(), 1, true) then
             return false
         end
     end
@@ -397,6 +431,9 @@ end
 
 -- The options open to team for a kind of deploy: (spawner, bundles) pairs, and why the others are out.
 function collect(team, kind, playerId)
+    if team ~= 1 and team ~= 2 then
+        return {}, { "no active team" }
+    end
     local fits = kind == "plane" and allowedPlane or allowed
     local wantAA = kind == "tank" and enemyPlaneActive(team) and botAATanks(team) < AA_TANKS_PER_TEAM
     -- Spawners already claimed by another bot's pending deploy: don't overwrite its reservation.
@@ -424,9 +461,9 @@ function collect(team, kind, playerId)
             local holder = spawner.reservedBy
             local reservedOther = holder ~= nil and (not holder.isValid or holder.id ~= playerId)
             local alreadyClaimed = claimed[spawner.uniqueId] == true
-            local wrongTeam = kind == "plane" and (not asSpawn or asSpawn.team ~= team)
-            local isDisabled = asSpawn ~= nil and not asSpawn.isEnabled
-            local isWalled = at ~= nil and Driving.Walled(at)
+            local wrongTeam = not asSpawn or asSpawn.team ~= team
+            local isDisabled = not asSpawn or not asSpawn.isEnabled or not spawner.offersVehicles
+            local isWalled = (kind == "tank" and not validPosition(at)) or (at ~= nil and Driving.Walled(at))
             local isOccupied = false
             -- (A plane's spawner isn't tested for a parked vehicle: other planes stand by on airfields.)
             if not isRefused and not planeLost and not reservedOther and not alreadyClaimed
@@ -436,7 +473,8 @@ function collect(team, kind, playerId)
             if not isRefused and not planeLost and not reservedOther and not alreadyClaimed
                 and not wrongTeam and spawner.canGiveVehicle and not isOccupied and not isDisabled and not isWalled then
                 local bundles, aaBundles = {}, {}
-                for _, name in ipairs(spawner:GetVehicleBundles(team)) do
+                local choices = kind == "tank" and tankChoices(spawner, team) or spawner:GetVehicleBundles(team) or {}
+                for _, name in ipairs(choices) do
                     if wantAA and isAATankBundle(name) then
                         table.insert(aaBundles, name)
                     elseif fits(name) then
@@ -516,7 +554,7 @@ function start(bot, kind, options, skipped)
             end
             local isAA = kind == "tank" and isAATankBundle(bundle)
             bot.tankDeploy = { spawner = option.spawner, bundle = bundle, key = option.key, waited = 0.0, kind = kind, isAA = isAA,
-                loadout = plan }
+                team = team, position = option.at, loadout = plan }
             pending[bot] = kind
             if isAA then
                 pendingAA[bot] = true
@@ -544,69 +582,88 @@ local function finish(bot)
     bot.tankDeploy = nil
 end
 
--- A deploy under way (bot.tankDeploy): spawns once the blueprint is in. True when the bot is now in its vehicle.
+local function heldBy(spawner, player)
+    local holder = spawner.reservedBy
+    return holder and holder.isValid and holder.id == player.id
+end
+
+function TankDeploys.Forget(bot)
+    local deploy = bot.tankDeploy
+    if deploy then
+        if bot.player.isValid and deploy.spawner.isValid and heldBy(deploy.spawner, bot.player) then
+            bot.player:CancelVehicleSpawn(deploy.spawner)
+        end
+        finish(bot)
+    end
+end
+
+local function stillEligible(bot, deploy)
+    local spawner, team = deploy.spawner, deploy.team
+    local spawn = SpawnEntity(spawner)
+    if not spawn or spawn.team ~= team or bot.player.teamId ~= team or not spawner.offersVehicles then
+        return false
+    end
+    if deploy.kind == "plane" then
+        -- Reserving an airfield may itself disable it. Airfields can be outside the infantry area.
+        return planesOpenFor(team, bot) and table.find(spawner:GetVehicleBundles(team) or {}, deploy.bundle) ~= nil
+    end
+    local at = spawner.transform and spawner.transform.trans
+    return spawn.isEnabled and validPosition(at) and vector.magnitude(at - deploy.position) <= 1.0
+        and not Driving.Walled(at) and not Game:IsOutsideCombatArea(at, team) and not occupied(spawner)
+        and table.find(tankChoices(spawner, team), deploy.bundle) ~= nil
+end
+
+-- Recheck the live reservation after streaming. Never overwrite another player's selection.
 function TankDeploys.Continue(bot, deltaTime)
     local deploy = bot.tankDeploy
     local player = bot.player
     local short = deploy.bundle:match("[^/]+$") or deploy.bundle
     deploy.waited += deltaTime
-    if not deploy.spawner.isValid or deploy.waited > READY_TIMEOUT then
-        if deploy.spawner.isValid then
-            player:CancelVehicleSpawn(deploy.spawner)
-        end
+    local spawner = deploy.spawner
+    if not spawner.isValid or deploy.waited > READY_TIMEOUT then
         Stats.Add("tankDeploysTimedOut")
         Log.Limited("tank timeout", string.format("%s: %s blueprint never arrived in %.0f s - deploy dropped", bot.name, short, READY_TIMEOUT))
-        pauseUntil[player.teamId] = Clock.now + 20
-        finish(bot)
+        pauseUntil[deploy.team] = Clock.now + 20
+        TankDeploys.Forget(bot)
         return false
     end
-    if deploy.waited < MIN_WAIT or not deploy.spawner.vehicleReady then
+    if player.teamId ~= deploy.team or player.soldier or (spawner.reservedBy and not heldBy(spawner, player)) then
+        Stats.Add("tankReservationsLost")
+        TankDeploys.Forget(bot)
         return false
     end
-    local holder = deploy.spawner.reservedBy
-    local held = holder and holder.isValid and holder.id == player.id
-    if deploy.kind == "plane" then
-        -- Ownership and pilot counts can change during loading. Reserving a spawner can disable it.
-        local spawn = SpawnEntity(deploy.spawner)
-        if not spawn or spawn.team ~= player.teamId or not planesOpenFor(player.teamId, bot) then
-            if held then
-                player:CancelVehicleSpawn(deploy.spawner)
-            end
-            finish(bot)
-            Stats.Add("planeDeploysCanceled")
-            return false
-        end
+    if deploy.waited < MIN_WAIT or not spawner.vehicleReady then
+        return false
     end
-    -- The spawner gives its vehicle only to the player holding its reservation (else result 2). Lost: select again
-    -- and wait for the blueprint again.
-    if not held then
-        local selected, why = player:SelectVehicleSpawn(deploy.spawner, deploy.bundle)
+    if not stillEligible(bot, deploy) then
+        Stats.Add(deploy.kind == "plane" and "planeDeploysCanceled" or "tankDeploysCanceled")
+        TankDeploys.Forget(bot)
+        return false
+    end
+    if not heldBy(spawner, player) then
         deploy.renewals = (deploy.renewals or 0) + 1
-        Stats.Add(selected and "tankReservationsRenewed" or "tankReservationsLost")
-        Log.Limited("tank reservation", string.format("%s: spawner %s no longer reserved for it (holder %s) - %s", bot.name,
-            tostring(deploy.spawner.uniqueId), holder and holder.isValid and holder.name or "none", selected and "selected again" or ("lost: " .. tostring(why))))
-        if not selected or deploy.renewals > 3 then
+        if deploy.renewals > 3 or not spawner.canGiveVehicle or not SpawnEntity(spawner).isEnabled
+            or not player:SelectVehicleSpawn(spawner, deploy.bundle) then
             refused[deploy.key] = Clock.now + 60
-            player:CancelVehicleSpawn(deploy.spawner)
-            finish(bot)
+            Stats.Add("tankReservationsLost")
+            TankDeploys.Forget(bot)
             return false
         end
+        Stats.Add("tankReservationsRenewed")
         deploy.waited = 0.0
         return false
     end
-    -- A round can change while the vehicle bundle is loading. Recheck applied rules before creating its crew.
+
     local rules = ServerRules.Get()
     local plan = deploy.loadout
     if not ServerRules.KitAllowed(rules, plan.class) then
-        player:CancelVehicleSpawn(deploy.spawner)
-        finish(bot)
+        TankDeploys.Forget(bot)
         return false
     end
     if plan.snapshot.revision ~= rules.revision then
         plan = Loadout.Build(plan.kit, plan.class, false, rules)
         if not plan then
-            player:CancelVehicleSpawn(deploy.spawner)
-            finish(bot)
+            TankDeploys.Forget(bot)
             return false
         end
         deploy.loadout = plan
@@ -651,7 +708,7 @@ function TankDeploys.Continue(bot, deltaTime)
             soldierD, within5))
     end
     if not vehicle or not player.soldier then
-        finish(bot)
+        TankDeploys.Forget(bot)
         Stats.Add("tankDeploysFailed")
         pauseUntil[player.teamId] = Clock.now + 20
         return false
@@ -679,16 +736,6 @@ function TankDeploys.Continue(bot, deltaTime)
     Driving.Adopt(bot, vehicle)
     finish(bot)
     return true
-end
-
--- The bot left (or the level ended) with a deploy under way.
-function TankDeploys.Forget(bot)
-    if bot.tankDeploy then
-        if bot.player.isValid and bot.tankDeploy.spawner.isValid then
-            bot.player:CancelVehicleSpawn(bot.tankDeploy.spawner)
-        end
-        finish(bot)
-    end
 end
 
 return TankDeploys

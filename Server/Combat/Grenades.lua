@@ -348,11 +348,14 @@ end
 -- smoke launcher in slot 5 with a round). Returns the two booleans.
 local function smokeSources(bot, soldier)
     local state = bot.grenades
+    if state.timer > 0 or state.smokeCooldown > 0 or bot.meleeOnly or (bot.revive and bot.revive.started) then
+        return false, false
+    end
     local grenadeName = bot.loadoutNames and bot.loadoutNames[GRENADE_SLOT] or ""
     local grenade = grenadeName:find("Smoke", 1, true) ~= nil and Weapon.SlotRounds(soldier, GRENADE_SLOT) > 0
-        and state.cooldown <= 0 and state.timer <= 0 and not (bot.revive and bot.revive.started)
+        and state.cooldown <= 0
     local launcherName = bot.loadoutNames and bot.loadoutNames[LAUNCHER_SLOT] or ""
-    local launcher = launcherName:find("Rifle_Smoke", 1, true) ~= nil and Weapon.SlotRounds(soldier, LAUNCHER_SLOT) ~= 0
+    local launcher = launcherName:find("Rifle_Smoke", 1, true) ~= nil and Weapon.SlotRounds(soldier, LAUNCHER_SLOT) > 0
     return grenade, launcher
 end
 
@@ -361,6 +364,7 @@ end
 local function startSmoke(bot, soldier, point, source)
     local state = bot.grenades
     local launcher = source == "launcher"
+    state.smokeCooldown = 30
     state.timer = launcher and LAUNCHER_WINDOW or THROW_WINDOW
     state.launcher, state.smoke, state.point, state.pressed, state.inHandAt, state.firedAt = launcher, true, point, false, nil, nil
     state.countBefore = Weapon.SlotRounds(soldier, launcher and LAUNCHER_SLOT or GRENADE_SLOT)
@@ -374,25 +378,49 @@ end
 -- Rush: a defender going in on its armed objective smokes the objective itself, blocking the guards' sight.
 -- The caller limits it to one per objective every 15 s. True when one started.
 function Grenades.SmokeAt(bot, soldier, point, why)
-    if bot.grenades.timer > 0 then
-        return false
-    end
-    -- (The grenade ignores the smoke cooldown; the launcher needs it over, and restarts it.)
     local grenade, launcher = smokeSources(bot, soldier)
-    local source = grenade and "grenade" or (launcher and bot.grenades.smokeCooldown <= 0) and "launcher" or nil
+    local source = grenade and "grenade" or launcher and "launcher" or nil
     if not source then
         return false
-    end
-    if source == "launcher" then
-        bot.grenades.smokeCooldown = 30
     end
     startSmoke(bot, soldier, point, source)
     Log.Limited("smoke use", string.format("%s %s - %s", bot.name, source == "launcher" and "firing its smoke launcher" or "throwing smoke", why))
     return true
 end
 
--- Smoke cover: an enemy seen lately and pinned down (suppression over 0.7) or reviving within 20 m - smoke half way
--- toward the enemy (8 m at most). 30 s between smokes. True when one started.
+-- Only a failed local cover search rolls this chance. Keep the intended screen
+-- on the enemy bearing, in front of us, with a clear path to the landing point.
+function Grenades.ScreenOpenGround(bot, soldier, me, target)
+    local action, state = bot.action, bot.grenades
+    if bot.cover.active or bot.revive or action.interact or action.melee or action.toolbox
+        or action.gadget1 or action.gadget2 or action.medPouch or action.throwGrenade
+        or bot.meleeOnly or state.timer > 0 or state.smokeCooldown > 0
+        or (bot.bounds and bot.bounds.outside) or (bot.steer.water and bot.steer.water.swimming) then
+        return false
+    end
+    local delta = target.position - me.feet
+    local distance = math.sqrt(delta.x * delta.x + delta.z * delta.z)
+    if distance <= 12 or distance >= 90 or Perception.IsSmokeBetween(me.eye, target.position) then
+        return false
+    end
+    local chance = 0.72 + 0.18 * Behavior.For(bot.player.teamId).cover
+    if math.random() >= chance then
+        return false
+    end
+    local point = me.feet + delta * (math.min(8, distance * 0.5) / distance)
+    if Perception.SightFraction(me.eye, point + vector.create(0, 0.4, 0)) < 0.98 then
+        return false
+    end
+    if not Grenades.SmokeAt(bot, soldier, point, "exposed without reachable cover") then
+        return false
+    end
+    action.fire, action.zoom, action.reload, action.selectWeapon = false, false, false, 0
+    bot.move.sprint, bot.wantCrouch = false, false
+    Stats.Add("openGroundSmokes")
+    return true
+end
+
+-- Smoke between the last threat and a rescue or a bot taking fire.
 function Grenades.TrySmoke(bot, soldier, combat, me)
     local state = bot.grenades
     if state.timer > 0 or state.smokeCooldown > 0 or not combat.lastSeen or combat.lastSeenTimer <= 0 then
@@ -410,7 +438,6 @@ function Grenades.TrySmoke(bot, soldier, combat, me)
         return false
     end
     local launcher = source == "launcher"
-    state.smokeCooldown = 30
     local anchor = reviving and revive.position or me.feet
     local dx, dz = combat.lastSeen.x - anchor.x, combat.lastSeen.z - anchor.z
     local d = math.max(math.sqrt(dx * dx + dz * dz), 1.0)
