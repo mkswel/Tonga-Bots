@@ -25,7 +25,8 @@ local REPORT_SHOTS = 300 -- a "real bullets" hit-rate line every this many shots
 local SEMI_PAUSE_MIN = 0.12 -- s minimum re-aim pause between semi / bolt shots
 local SEMI_PAUSE_SPAN = 0.18 -- s random spread added to semi / bolt re-aim pause
 
--- Rounds that just left the bot's gun crack past / into its target: suppression on a bot target.
+-- Rounds that just left the bot's gun add Tonga-Bots' local fire-pressure hint
+-- to a bot target. BFV does not expose a native BF1-style suppression field.
 local function nearMiss(target, shots, getBot)
     local victim = getBot and getBot(target.player)
     if victim and victim.combat then
@@ -124,10 +125,11 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
         local baseCover = combat.temperament == "suppressor" and 0.75 or combat.temperament == "rusher" and 0.45 or 0.6
         local coverChance = math.clamp(baseCover + 0.38 * profile.cover * temperamentCover, 0, 0.99)
         combat.engageCover = not bot.cover.active and distance > 20 and distance < 70 and math.random() < coverChance
-        -- BF1-style reaction includes turn direction, confirmation strength and
-        -- suppression. The result stays within the existing reaction budget.
+        -- BF1-style reaction includes turn direction and confirmation strength.
+        -- BFV has no engine suppression state, so the shared model stays on
+        -- distance, geometry and confidence.
         combat.reactionTimer = Aiming.ReactionDelay(distance, combat.targetFacingMe, profile,
-            combat.pace, combat.suppression, combat.targetConfidence)
+            combat.pace, combat.targetConfidence)
         combat.settleTime = 0
         combat.burstShotsLeft = 0
         combat.burstShotIndex = 0
@@ -331,12 +333,11 @@ function Firing.Update(bot, combat, action, soldier, target, aim, live, info, de
             if automatic then
                 local u = math.random()
                 local burstBias = math.clamp((combat.targetSpeed or 0) / 8, 0, 1)
-                local suppressionCut = math.clamp(combat.suppression or 0, 0, 1)
                 combat.burstShotsLeft = distance < 15 and 4 + math.floor(u * 5)
                     or distance < 40 and 2 + math.floor(u * 3)
                     or 1 + math.floor(u * 2)
                 combat.burstShotsLeft = math.max(1, combat.burstShotsLeft
-                    - math.floor(burstBias * 1.5 + suppressionCut * 1.5))
+                    - math.floor(burstBias * 1.5))
                 -- A suppressor holds the trigger one round longer past 15 m.
                 if combat.temperament == "suppressor" and distance >= 15 then
                     combat.burstShotsLeft += 1

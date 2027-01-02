@@ -82,6 +82,20 @@ function Threat.Touch(state, id, amount, position, now, reason)
     return entry
 end
 
+-- Record visual evidence only when the caller has a new confirmation. A target
+-- that remains visible across scan ticks must not gain threat indefinitely.
+-- Passing `newConfirmation = true` also covers a target that was lost and then
+-- reacquired.
+function Threat.TouchVisual(state, id, amount, position, now, newConfirmation)
+    if not state then
+        return nil
+    end
+    if not newConfirmation then
+        return find(state, id)
+    end
+    return Threat.Touch(state, id, amount, position, now, "visual")
+end
+
 -- Decay and prune the ledger. This is intentionally O(capacity), since the
 -- capacity is small and bounded per Bot.
 function Threat.Decay(state, now)

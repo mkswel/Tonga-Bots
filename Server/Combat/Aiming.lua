@@ -134,7 +134,8 @@ function Aiming.OnTarget(bot, aim)
 end
 
 -- Draws a new human aim error (radians; the engine adds gun spread). Settles 3x->1x over ~0.6 s, grows with burst,
--- movement and suppression, smaller crouched/prone; x1 up to 30 m, x0.55 from 70 m. Returns the sigma used.
+-- movement and the legacy local fire-pressure heuristic, smaller crouched/prone; x1 up to 30 m, x0.55 from 70 m.
+-- Returns the sigma used. The pressure value is maintained by Tonga-Bots and is not BFV engine suppression.
 function Aiming.DrawShotError(combat, automatic, distance, profile)
     local base = automatic and 0.009 or 0.007
     local burstStep = combat.burstShotsLeft > 0 and math.max(0, combat.burstShotIndex - 1) or 0
@@ -155,14 +156,15 @@ end
 
 -- Shared reaction model. Targeting supplies the target's view cosine so a
 -- threat already facing the Bot is confirmed faster than a peripheral target.
-function Aiming.ReactionDelay(distance, facingMe, profile, pace, suppression, confidence)
+-- BFV has no engine suppression state, so this model uses only observable
+-- target geometry and confirmation confidence.
+function Aiming.ReactionDelay(distance, facingMe, profile, pace, confidence)
     local u = math.random()
     local near = math.clamp((distance - 8) / 16, 0, 1)
     local base = (0.20 + u * 0.15) * (1 - near) + (0.25 + u * 0.35 + distance * 0.004) * near
     local turnPenalty = 0.12 * math.clamp((1 - math.max(facingMe or 0.0, -1.0)) * 0.5, 0, 1)
     local confidencePenalty = 0.10 * (1 - math.clamp(confidence or 0.0, 0, 1))
-    local suppressionPenalty = 0.10 * math.clamp(suppression or 0.0, 0, 1)
-    return (base + turnPenalty + confidencePenalty + suppressionPenalty)
+    return (base + turnPenalty + confidencePenalty)
         * (pace or 1.0) * (profile.reactionScale or 1.0)
 end
 

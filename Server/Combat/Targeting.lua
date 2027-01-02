@@ -27,10 +27,10 @@ local HEARING_RANGE = 50.0     -- gunfire heard toward the bot's goal; 30 m any 
 local SIGHT_GRACE = 0.6        -- seen again this soon after losing sight: still engaged
 local CARRIER_PRIORITY = 35.0  -- Airborne: the bomb carrier counts this many metres nearer, and is noticed twice as fast
 
--- Damage taken since last tick: adds suppression, records the attacker, and if it isn't the visible target, makes its
+-- Damage taken since last tick: adds a local fire-pressure hint, records the attacker, and if it isn't the visible target, makes its
 -- position the last-seen spot so the bot turns to the fire.
 function Targeting.TakeHits(bot, combat, alive, me)
-    -- Suppression once for all the damage since the last think; per event, shotgun pellets alone gave full suppression.
+    -- Local fire pressure once for all the damage since the last think; per event, shotgun pellets alone gave full pressure.
     if #combat.pendingHits > 0 then
         local total = 0
         for _, hit in ipairs(combat.pendingHits) do
@@ -233,7 +233,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
     end
 
     -- Noticing takes time: longer far away, for a prone target and at the edge of vision; much shorter for someone
-    -- shooting at us; slower under suppression. The current target stays engaged while visible.
+    -- shooting at us. The legacy local fire-pressure heuristic may add caution, but this is not a BFV engine state.
     local engage = false
     if best then
         local soldier = best.soldier
@@ -295,6 +295,7 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
 
     if engage then
         target = best.soldier
+        local newVisualConfirmation = not (combat.targetVisible and combat.targetId == target.id)
         if combat.targetId ~= target.id then
             combat.targetSwitches = (combat.targetSwitches or 0) + 1
             combat.targetLastSwitchAt = Clock.now
@@ -313,8 +314,8 @@ function Targeting.Update(bot, combat, deltaTime, alive, me, objective)
         if best.carrier then
             Stats.Add("carrierTargetScans") -- (a scan that picked the bomb carrier)
         end
-        Threat.Touch(combat.threats, target.id, 1.2 + (best.facingMe > 0.9 and 0.8 or 0.0),
-            target.position, Clock.now, "visual")
+        Threat.TouchVisual(combat.threats, target.id, 1.2 + (best.facingMe > 0.9 and 0.8 or 0.0),
+            target.position, Clock.now, newVisualConfirmation)
         local p = target.position
         if target.fwdX * (feet.x - p.x) + target.fwdZ * (feet.z - p.z) > 0.9 * math.max(math.sqrt((feet.x - p.x) ^ 2 + (feet.z - p.z) ^ 2), 1e-3) then
             Stats.Add("threatTargets") -- the target chosen faces this bot
