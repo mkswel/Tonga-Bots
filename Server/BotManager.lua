@@ -160,8 +160,8 @@ end
 -- The counters TEST SUMMARY lists first, in this order.
 local SUMMARY_ORDER = { "bots", "alive", "botsMadeRoom", "botsRefilled", "spawns", "slowSpawns",
     -- Combat (Combat/*): shots and hits (the hit rate line comes first), engagements, ammo, range holds, stance.
-    "shots", "hits", "pelletHits", "sidearmShots", "sidearmHits", "fireTicks", "fightTicks", "noticed", "targetsAcquired",
-    "targetsLost", "threatTargets", "sightGraceReacquires", "attackerThroughCover", "sightChestBlocked", "sightHeadChecks", "sightHeadOnly", "hitsTaken", "unseenHitReactions",
+    "shots", "hits", "pelletHits", "sidearmShots", "sidearmHits", "fireTicks", "fightTicks", "noticed", "firestormSearchSight", "targetsAcquired",
+    "targetsLost", "threatTargets", "sightGraceReacquires", "attackerThroughCover", "sightChestBlocked", "sightHeadChecks", "sightHeadOnly", "hitsTaken", "airDamageCancelled", "unseenHitReactions",
     "heardShots", "lastSeenTicks", "suppressFireTicks", "suppressTeammateHolds", "reloads", "outOfAmmo",
     "sidearmHolds", "lowAmmo", "resupplied", "closingIn", "closingInTicks", "closingInFlips", "ammoSavingHolds",
     "proneHolds", "crouches", "crouchNoCover", "strafes", "fireChecks", "fireTeammate", "fireOtherSoldier", "fireMaterial",
@@ -185,7 +185,7 @@ local SUMMARY_ORDER = { "bots", "alive", "botsMadeRoom", "botsRefilled", "spawns
     "mcomOuterSpots", "mcomCommits", "mcomCommitTicks", "defuseRuns", "defenseGatherTicks", "defuseFirstTicks",
     "spawnsOnSquadmate", "spawnsOnFlag", "spawnsAtTeamSpawner", "gaveUp", "giveUpNotDowned",
     -- Revives (Revive.lua).
-    "reviveAssignedMedic", "reviveAssignedSquad", "revivesStartedMedic", "revivesStartedSquad", "revivesDone", "reviveRefusals",
+    "reviveAssignedMedic", "reviveAssignedSquad", "revivesStartedMedic", "revivesStartedSquad", "revivesDone", "reviveRefusals", "reviveInterrupts",
     "reviveStalls", "reviveTimeouts", "giveUpHeldForReviver",
     -- Grenades (Combat/Grenades.lua) and the explosion damage bots dealt.
     "grenadeThrowsStarted", "grenadeThrows_frag", "grenadeThrows_fire", "grenadeThrowsLeftHand", "grenadeThrowsPressedNotThrown",

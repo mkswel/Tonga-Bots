@@ -1082,6 +1082,21 @@ function Combat.InstallHooks(findBot, inHangar)
     getBot = findBot
     TankGun.Install(findBot)
     Hooks:Install("Soldier:Damage", 0, function(hook, soldier, info, giverInfo)
+        -- A Firestorm replacement soldier can publish a body before the
+        -- parachute state has settled. DamageArea and other world damage can
+        -- otherwise eliminate it during free fall, which removes a player
+        -- before the round has even reached the ground. The protection is
+        -- limited to the two airborne states and only to bots. Ground combat
+        -- keeps the game's normal damage path.
+        local airborneBot = soldier and soldier.player and getBot(soldier.player)
+        if airborneBot and airborneBot.dakar
+            and (airborneBot.dakar.state == "FreeFall" or airborneBot.dakar.state == "Parachuting")
+            and info and (info.damage or 0) > 0 then
+            info.damage = 0
+            Stats.Add("airDamageCancelled")
+            hook:Return()
+            return
+        end
         -- Cancel the attack before hit accounting or melee locks, including
         -- human attackers. Leave world damage and scripted cleanup alone.
         if inHangar and inHangar() and giverInfo and giverInfo.giver
